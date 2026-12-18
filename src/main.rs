@@ -2,6 +2,8 @@
 mod config;
 mod dns;
 mod entry;
+mod routes;
+mod sys;
 
 use config::{EditAction, Mode, Paths, Provider};
 use std::process::{Command, ExitCode};
