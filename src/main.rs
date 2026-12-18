@@ -111,6 +111,7 @@ fn run(args: &[String]) -> CmdResult {
     let rest = args.get(1..).unwrap_or(&[]);
     match cmd {
         "help" | "-h" | "--help" => println!("{USAGE}"),
+        "version" | "--version" | "-V" => println!("vpn-split {}", env!("CARGO_PKG_VERSION")),
         "list" | "ls" => print_lines(&config::entries(&p)?),
         "add" => print_lines(&config::edit(&p, EditAction::Add, rest)?),
         "remove" | "rm" => print_lines(&config::edit(&p, EditAction::Remove, rest)?),

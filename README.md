@@ -4,12 +4,18 @@ macOS 選單列與 CLI 工具。讓指定網域、IPv4 或網段走 VPN，其餘
 
 ## 安裝
 
-需要 macOS；選單列另需安裝 [SwiftBar](https://swiftbar.app/)。在 repo 目錄執行：
+需要 macOS 11 以上（Apple Silicon 或 Intel）；選單列另需安裝 [SwiftBar](https://swiftbar.app/)。不需要 Xcode、Python 或 Rust。
 
 ```bash
-./install.command             # 只安裝 CLI 與選單，不改路由
-./install.command --routing   # 同時啟用分流服務，需要 sudo
+# 只安裝 CLI 與選單，不改路由
+curl -fsSL https://github.com/dennisyang101/vpn-split/releases/latest/download/install.sh | bash
+# 同時啟用分流服務，需要 sudo
+curl -fsSL https://github.com/dennisyang101/vpn-split/releases/latest/download/install.sh | bash -s -- --routing
 ```
+
+安裝程式會下載 universal binary、核對 sha256，再執行 `vpn-split install`。指定版本：在 `bash` 前加 `VPN_SPLIT_VERSION=v0.1.0`。已安裝時可直接執行 `vpn-split install [--routing]` 重新安裝。
+
+從舊版（Bash 版）升級：直接執行上面的指令。`--routing` 會先停止舊服務、以新版復原既有路由狀態，並移除舊的 DNS helper。
 
 CLI 位於 `~/.local/bin/vpn-split`，請將 `~/.local/bin` 加入 `PATH`。SwiftBar 沿用既有插件目錄，未設定時請選擇 `~/.config/swiftbar`。重複安裝即為更新，保留 `~/.config/vpn-split/` 的設定。
 
@@ -65,7 +71,7 @@ vpn-split add speed.cloudflare.com
 2. 轉送器向 DNS 查詢（優先用 VPN 為該網域設定的 DNS，否則用系統預設），記下回應中的 IPv4；已有其他路由的 IP 會略過
 3. 分流模式下，新 IP 會等路由改走 VPN 後才回應，最多等 3 秒。逾時或該 IP 被略過時仍會回應，此時第一個連線可能走直連
 
-若新主機第一次連線慢約 2 秒，多半是 VPN 推送的 DNS（`scutil --dns` 的 resolver #1）只能經隧道連線，請把該 IPv4 加入清單。需要 `/usr/bin/python3`（Xcode Command Line Tools 內建）。學到的 IP 保留到重開機；移除萬用項目後即不再走 VPN。分流服務停止時會移除它建立的 `/etc/resolver` 檔案，既有的同名檔案不會被覆寫。
+若新主機第一次連線慢約 2 秒，多半是 VPN 推送的 DNS（`scutil --dns` 的 resolver #1）只能經隧道連線，請把該 IPv4 加入清單。DNS 轉送器與路由在同一個 process：先加路由，再回應 DNS。學到的 IP 保留到重開機；移除萬用項目後即不再走 VPN。分流服務停止時會移除它建立的 `/etc/resolver` 檔案，既有的同名檔案不會被覆寫。
 
 新安裝的 `hosts.txt` 預設包含 `speed.cloudflare.com`（測速）與 `api.ipify.org`（VPN 出口 IP 診斷），可直接使用相關功能。重裝不會改動既有清單；若舊版或自訂清單缺少診斷網域，可手動加入 `vpn-split add api.ipify.org`。只有確認該測試連線走 VPN 才採用結果。診斷會連線至 Cloudflare、清單中的 ipify 與受測網站，不會上傳整份清單。
 
@@ -81,16 +87,17 @@ vpn-split add speed.cloudflare.com
 ## 移除與開發
 
 ```bash
-./uninstall.command           # 移除 CLI 與選單，保留設定
-./uninstall.command --routing # 先停用並復原路由，再移除工具
-make check                    # 開發驗證，需要 Python 3 與 ShellCheck
+vpn-split uninstall           # 移除 CLI 與選單，保留設定
+vpn-split uninstall --routing # 先停用並復原路由，再移除工具
+make check                    # 開發驗證：Rust 工具鏈、Python 3、ShellCheck
+make dist                     # 產生 dist/ 下的 universal binary、checksum 與 install.sh
 ```
 
-| 檔案 | 用途 |
+| 路徑 | 用途 |
 |---|---|
-| `vpn-split` | CLI，同時是 root 路由 daemon |
-| `vpn-split-dns` | 萬用網域的 DNS 轉送器，由 daemon 啟動 |
-| `vpn-split.1m.sh` | SwiftBar 選單 |
-| `install.command`、`uninstall.command`、`lib/routing-service.sh` | 安裝與移除；`--routing` 才會動 launchd 服務 |
+| `src/` | Rust 原始碼：CLI、root 路由 daemon 與內建 DNS 轉送器，同一個執行檔 |
+| `menu/vpn-split.1m.sh` | SwiftBar 選單，編譯時嵌入執行檔，由 `install` 寫出 |
+| `scripts/install.sh` | 一行安裝指令下載的腳本 |
+| `tests/test_integration.py` | CLI 黑箱測試，以 PATH mock 驗證，不改動開發機網路 |
 
-執行工具本身只需系統 Bash 3.2；萬用網域另需 `/usr/bin/python3`。測試以 mock 驗證路由、provider 與安裝流程，不改動開發機網路；GitHub CI 執行相同檢查。
+發布：更新 `Cargo.toml` 的 `version`，推送 `vX.Y.Z` tag（預發布用 `vX.Y.Z-rc1`），GitHub Actions 會測試並把 `dist/` 上傳到 Releases。
