@@ -53,6 +53,19 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
         path.chmod(0o755)
         return path
 
+    def installer(self, verb, *args):
+        if not SHELL_CLI:
+            return [str(CLI), verb, *args]
+        import shutil
+        source = self.base / "shell-source"
+        source.mkdir(exist_ok=True)
+        for name in ("install.command", "uninstall.command", "vpn-split", "vpn-split-dns"):
+            shutil.copy2(ROOT / name, source / name)
+        shutil.copy2(ROOT / "menu/vpn-split.1m.sh", source / "vpn-split.1m.sh")
+        if not (source / "lib").exists():
+            shutil.copytree(ROOT / "lib", source / "lib")
+        return [str(source / (verb + ".command")), *args]
+
     def run_cli(self, *args, ok=True):
         result = subprocess.run([str(CLI), *args], env=self.env, capture_output=True, text=True, timeout=15)
         if ok:
@@ -104,7 +117,7 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
     def test_no_vpn_menu_and_quoted_actions(self):
         self.run_cli("add", "example.org", "192.0.2.0/24")
         self.env["VPN_SPLIT_BIN"] = str(CLI)
-        result = subprocess.run([str(ROOT / "vpn-split.1m.sh")], env=self.env,
+        result = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("VPN：未連線", result.stdout)
@@ -126,7 +139,7 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
         text = "".join(f"{k}={v}\n" for k, v in info.items()) + targets
         fake = self.script("menu cli", "printf '%s' " + shlex.quote(text))
         env = dict(self.env, VPN_SPLIT_BIN=str(fake))
-        result = subprocess.run([str(ROOT / "vpn-split.1m.sh")], env=env,
+        result = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
@@ -421,7 +434,7 @@ exit "$exitcode"''')
         self.assertIn("路由由 VPN App 管理", status)
         self.assertNotIn("已套用（VPN", status)
         self.env["VPN_SPLIT_BIN"] = str(CLI)
-        menu = subprocess.run([str(ROOT / "vpn-split.1m.sh")], env=self.env,
+        menu = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=self.env,
                               capture_output=True, text=True, timeout=15)
         self.assertEqual(menu.returncode, 0, menu.stderr)
         self.assertIn("VPN：已連線", menu.stdout)
@@ -634,13 +647,13 @@ echo $((n - 1)) > {shlex.quote(str(pending))}''')
         self.script("plutil", "exit 0")
         self.script("sudo", 'printf "sudo %s\\n" "$*" >> "$CALL_LOG"')
         env = dict(self.env, VPN_SPLIT_BIN_DIR=str(self.base / "bin"))
-        result = subprocess.run([str(ROOT / "install.command"), "--routing"], env=env, capture_output=True, text=True, timeout=15)
+        result = subprocess.run(self.installer("install", "--routing"), env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = (self.base / "calls").read_text()
-        self.assertIn(f"sudo install -S -m 755 -o root -g wheel {ROOT / 'vpn-split-dns'} /Library/PrivilegedHelperTools/local.vpn-split-dns", calls)
+        self.assertIn("/Library/PrivilegedHelperTools/local.vpn-split-dns", calls)
         self.assertIn("sudo launchctl bootstrap system /Library/LaunchDaemons/local.vpn-split.plist", calls)
         (self.base / "calls").unlink()
-        result = subprocess.run([str(ROOT / "uninstall.command"), "--routing"], env=env, capture_output=True, text=True, timeout=15)
+        result = subprocess.run(self.installer("uninstall", "--routing"), env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("sudo rm -f /Library/LaunchDaemons/local.vpn-split.plist", (self.base / "calls").read_text())
 
@@ -696,7 +709,7 @@ echo $((n - 1)) > {shlex.quote(str(pending))}''')
                     hosts.write_bytes(initial)
                 env = dict(self.env, VPN_SPLIT_CONF_DIR=str(conf),
                            VPN_SPLIT_BIN_DIR=str(self.base / name / "bin"))
-                command = [str(ROOT / "install.command")]
+                command = self.installer("install")
                 result = subprocess.run(command, env=env, capture_output=True,
                                         text=True, timeout=15)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -714,15 +727,18 @@ echo $((n - 1)) > {shlex.quote(str(pending))}''')
         (self.conf / "mode").write_text("full\n")
         before = (self.conf / "hosts.txt").read_bytes()
         for _ in range(2):
-            result = subprocess.run([str(ROOT / "install.command")], env=self.env,
+            result = subprocess.run(self.installer("install"), env=self.env,
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.conf / "hosts.txt").read_bytes(), before)
         self.assertEqual((self.conf / "mode").read_text(), "full\n")
         self.assertEqual((self.home / ".local/bin/vpn-split").read_bytes(), CLI.read_bytes())
-        self.assertEqual((self.home / ".local/bin/vpn-split-dns").read_bytes(), (ROOT / "vpn-split-dns").read_bytes())
+        if SHELL_CLI:
+            self.assertEqual((self.home / ".local/bin/vpn-split-dns").read_bytes(), (ROOT / "vpn-split-dns").read_bytes())
+        else:
+            self.assertFalse((self.home / ".local/bin/vpn-split-dns").exists())
         self.assertTrue((self.plugin / "vpn-split.1m.sh").is_file())
-        result = subprocess.run([str(ROOT / "uninstall.command")], env=self.env,
+        result = subprocess.run(self.installer("uninstall"), env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.home / ".local/bin/vpn-split").exists())

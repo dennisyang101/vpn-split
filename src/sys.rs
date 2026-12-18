@@ -12,6 +12,11 @@ pub struct Out {
 pub trait Sys: Send + Sync {
     fn run(&self, prog: &str, args: &[&str]) -> io::Result<Out>;
 
+    fn status(&self, prog: &str, args: &[&str]) -> io::Result<Option<i32>> {
+        self.run(prog, args)
+            .map(|out| Some(if out.ok { 0 } else { 1 }))
+    }
+
     /// stdout of a successful run; None on spawn failure or non-zero exit.
     fn output(&self, prog: &str, args: &[&str]) -> Option<String> {
         self.run(prog, args).ok().filter(|o| o.ok).map(|o| o.stdout)
@@ -26,6 +31,9 @@ pub trait Sys: Send + Sync {
 pub struct RealSys;
 
 impl Sys for RealSys {
+    fn status(&self, prog: &str, args: &[&str]) -> io::Result<Option<i32>> {
+        Command::new(prog).args(args).status().map(|s| s.code())
+    }
     fn run(&self, prog: &str, args: &[&str]) -> io::Result<Out> {
         let out = Command::new(prog)
             .args(args)

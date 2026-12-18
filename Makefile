@@ -1,4 +1,4 @@
-SHELLS := vpn-split vpn-split.1m.sh install.command uninstall.command lib/routing-service.sh tests/test.sh
+SHELLS := vpn-split menu/vpn-split.1m.sh install.command uninstall.command lib/routing-service.sh tests/test.sh
 .PHONY: check test lint
 check: test lint
 

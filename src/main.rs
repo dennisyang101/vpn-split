@@ -2,6 +2,7 @@
 mod config;
 mod dns;
 mod entry;
+mod install;
 mod journal;
 mod routes;
 mod sys;
@@ -111,6 +112,19 @@ fn run(args: &[String]) -> CmdResult {
         "list" | "ls" => print_lines(&config::entries(&p)?),
         "add" => print_lines(&config::edit(&p, EditAction::Add, rest)?),
         "remove" | "rm" => print_lines(&config::edit(&p, EditAction::Remove, rest)?),
+        "install" | "uninstall" => match rest {
+            [arg] if arg == "-h" || arg == "--help" => {
+                println!("Usage: vpn-split {cmd} [--routing]")
+            }
+            [] => install::run(&p, &sys::RealSys, cmd == "uninstall", false)?,
+            [arg] if arg == "--routing" => {
+                install::run(&p, &sys::RealSys, cmd == "uninstall", true)?
+            }
+            _ => {
+                eprintln!("Usage: vpn-split {cmd} [--routing]");
+                return Err(Failure(String::new(), 2));
+            }
+        },
         "config" => cmd_config(&p, rest)?,
         "mode" => cmd_mode(&p, rest)?,
         "connect" => provider_action(&p, true)?,
