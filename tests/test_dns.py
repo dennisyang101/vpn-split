@@ -86,6 +86,16 @@ class ForwarderTest(unittest.TestCase):
         self.patch("subprocess", mock.Mock(run=lambda *a, **k: mock.Mock(stdout=text)))
         self.assertEqual(dns.upstreams("a.stg.example", 53535), ["10.1.0.2"])
 
+    def test_upstreams_keep_last_config_when_refresh_times_out(self):
+        text = "DNS configuration\n\nresolver #1\n  nameserver[0] : 10.1.0.2\n"
+        self.patch("_scutil_cache", (0.0, text))
+        self.patch("time", mock.Mock(monotonic=lambda: 100.0))
+
+        def slow(*args, **kwargs):
+            raise dns.subprocess.TimeoutExpired("scutil", 5)
+        self.patch("subprocess", mock.Mock(run=slow, TimeoutExpired=dns.subprocess.TimeoutExpired))
+        self.assertEqual(dns.upstreams("a.stg.example", 53535), ["10.1.0.2"])
+
     def test_route_lookup_failure_still_returns_answer(self):
         reply = answer("a.stg.example", ["198.51.100.1"])
         self.patch("upstreams", lambda name, port: ["192.0.2.53"])

@@ -102,7 +102,12 @@ def upstreams(name, port):
     global _scutil_cache
     stamp, text = _scutil_cache
     if not text or time.monotonic() - stamp > UPSTREAM_TTL:
-        text = subprocess.run(["/usr/sbin/scutil", "--dns"], capture_output=True, text=True, timeout=5).stdout
+        try:
+            text = subprocess.run(["/usr/sbin/scutil", "--dns"], capture_output=True, text=True, timeout=5).stdout
+        except subprocess.TimeoutExpired:
+            if not text:
+                raise
+            print("vpn-split-dns: scutil --dns timed out; reusing previous resolvers", file=sys.stderr)
         _scutil_cache = (time.monotonic(), text)
     return parse_upstreams(text, name, port)
 
