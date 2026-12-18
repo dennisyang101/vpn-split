@@ -49,7 +49,7 @@ valid_domain() {
 valid_wildcard() { [[ $1 == '*.'* ]] && valid_domain "${1#\*.}"; }
 normalize() {
   local value=$1
-  value=$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')
+  if [[ $value == *[[:upper:]]* ]]; then value=$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]'); fi
   if [[ $value == http://* || $value == https://* ]]; then
     value=${value#*://}; value=${value%%[/?#]*}; value=${value%%:*}
   fi
@@ -221,7 +221,11 @@ tunnel() {
   printf '%s %s\n' "$gw" "$iface"
 }
 resolve() {
-  dscacheutil -q host -a name "$1" 2>/dev/null | awk '/^ip_address:/{print $2}' | while IFS= read -r ip; do valid_ip "$ip" && printf '%s\n' "$ip"; done | sort -u
+  local out key ip
+  out=$(dscacheutil -q host -a name "$1" 2>/dev/null) || return 0
+  while read -r key ip; do
+    if [[ $key == ip_address: ]] && valid_ip "$ip"; then printf '%s\n' "$ip"; fi
+  done <<< "$out"
 }
 route_add() { route -n add -net "$1" "$2" >/dev/null 2>&1; }
 route_delete() { route -n delete -net "$1" "$2" >/dev/null 2>&1; }
@@ -406,22 +410,23 @@ secure_run_dir() {
   [[ ! -e $STATE || $(stat -f %u "$STATE") == 0 ]] || return 1
 }
 secure_config() {
-  local uid=${VPN_SPLIT_UID:-} path owner permissions
+  local uid=${VPN_SPLIT_UID:-} path info owner permissions
   [[ $uid =~ ^[0-9]+$ && $uid != 0 && $CONF_DIR == /* ]] || { fail '缺少受信任的設定擁有者 UID'; return 1; }
   path=$CONF_DIR
   while :; do
     [[ -d $path && ! -L $path ]] || { fail "設定資料夾不可為符號連結：$path"; return 1; }
-    owner=$(stat -f %u "$path") || return
-    permissions=$(stat -f %Lp "$path") || return
+    info=$(stat -f '%u %Lp' "$path") || return
+    read -r owner permissions <<< "$info"
     [[ $permissions =~ ^[0-7]{3,4}$ && ( $owner == "$uid" || $owner == 0 ) ]] || return 1
     (( (8#$permissions & 0022) == 0 )) || { fail "設定資料夾可由其他使用者寫入：$path"; return 1; }
     [[ $path != / ]] || break
-    path=$(dirname "$path")
+    path=${path%/*}; path=${path:-/}
   done
   for path in "$HOSTS" "$MODE_FILE"; do
     [[ -e $path || -L $path ]] || continue
-    [[ -f $path && ! -L $path && $(stat -f %u "$path") == "$uid" ]] || { fail '清單與模式必須由指定使用者擁有，且不可為符號連結'; return 1; }
-    permissions=$(stat -f %Lp "$path") || return
+    info=$(stat -f '%u %Lp' "$path") || return
+    read -r owner permissions <<< "$info"
+    [[ -f $path && ! -L $path && $owner == "$uid" ]] || { fail '清單與模式必須由指定使用者擁有，且不可為符號連結'; return 1; }
     if [[ ! $permissions =~ ^[0-7]{3,4}$ ]] || (( (8#$permissions & 0022) != 0 )); then fail '清單與模式不可由其他使用者寫入'; return 1; fi
   done
 }

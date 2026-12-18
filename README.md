@@ -65,7 +65,7 @@ vpn-split add speed.cloudflare.com
 2. 轉送器向 DNS 查詢（優先用 VPN 為該網域設定的 DNS，否則用系統預設），記下回應中的 IPv4；已有其他路由的 IP 會略過
 3. 分流模式下，新 IP 會等路由改走 VPN 後才回應，最多等 3 秒。逾時或該 IP 被略過時仍會回應，此時第一個連線可能走直連
 
-需要 `/usr/bin/python3`（Xcode Command Line Tools 內建）。學到的 IP 保留到重開機；移除萬用項目後即不再走 VPN。分流服務停止時會移除它建立的 `/etc/resolver` 檔案，既有的同名檔案不會被覆寫。
+若新主機第一次連線慢約 2 秒，多半是 VPN 推送的 DNS（`scutil --dns` 的 resolver #1）只能經隧道連線，請把該 IPv4 加入清單。需要 `/usr/bin/python3`（Xcode Command Line Tools 內建）。學到的 IP 保留到重開機；移除萬用項目後即不再走 VPN。分流服務停止時會移除它建立的 `/etc/resolver` 檔案，既有的同名檔案不會被覆寫。
 
 新安裝的 `hosts.txt` 預設包含 `speed.cloudflare.com`（測速）與 `api.ipify.org`（VPN 出口 IP 診斷），可直接使用相關功能。重裝不會改動既有清單；若舊版或自訂清單缺少診斷網域，可手動加入 `vpn-split add api.ipify.org`。只有確認該測試連線走 VPN 才採用結果。診斷會連線至 Cloudflare、清單中的 ipify 與受測網站，不會上傳整份清單。
 
