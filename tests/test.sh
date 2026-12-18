@@ -14,7 +14,7 @@ CLI=$ROOT/vpn-split
 count=0
 failures=0
 check() { count=$((count+1)); if (( $1 != 0 )); then printf 'FAIL: %s\n' "$2" >&2; failures=$((failures+1)); fi; }
-contains() { printf '%s\n' "$1" | grep -Fqx -- "$2"; }
+contains() { grep -Fqx -- "$2" <<< "$1"; }
 
 # Stub every command that could touch network, host routes, VPN state, or privilege.
 cat >"$MOCKBIN/curl" <<'MOCK'

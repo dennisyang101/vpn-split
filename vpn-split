@@ -217,7 +217,7 @@ tunnel() {
     [[ -n $gw && -n $iface ]] || return 1
   fi
   peers=$(iface_for_gw "$gw")
-  [[ $peers == "$iface" ]] && ifconfig "$iface" 2>/dev/null | grep -q '<UP,' || return 1
+  [[ $peers == "$iface" ]] && grep -q '<UP,' < <(ifconfig "$iface" 2>/dev/null) || return 1
   printf '%s %s\n' "$gw" "$iface"
 }
 resolve() {
@@ -232,7 +232,7 @@ restore_routes() {
   [[ -f $STATE ]] || return 0
   gw=$(state_get gw); iface=$(state_get iface)
   valid_ip "$gw" && [[ $iface =~ ^utun[0-9]+$ ]] || { fail '無效的路由狀態，保留供人工檢查'; return 1; }
-  if [[ $(iface_for_gw "$gw") == "$iface" ]] && ifconfig "$iface" 2>/dev/null | grep -q '<UP,'; then live=yes; fi
+  if [[ $(iface_for_gw "$gw") == "$iface" ]] && grep -q '<UP,' < <(ifconfig "$iface" 2>/dev/null); then live=yes; fi
   # Restore the VPN defaults before removing host routes so rollback cannot expose an accidental gap.
   for target in "${HALVES[@]}"; do
     grep -qxF "removed=$target" "$STATE" || continue
