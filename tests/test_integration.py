@@ -7,7 +7,9 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "vpn-split"
+CLI = Path(os.environ.get("VPN_SPLIT_CLI", ROOT / "vpn-split")).resolve()
+# White-box tests source the Bash implementation; the Rust port covers them as unit tests.
+SHELL_CLI = CLI == ROOT / "vpn-split"
 SERVICE = ROOT / "lib/routing-service.sh"
 
 
@@ -60,6 +62,8 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
         return result
 
     def source(self, code, ok=True, path=CLI):
+        if not SHELL_CLI:
+            self.skipTest("ported to Rust unit tests")
         result = subprocess.run(["/bin/bash", "-c", 'source "$1"; ' + code, "test", str(path)],
                                 env=self.env, capture_output=True, text=True, timeout=15)
         if ok:
@@ -77,6 +81,17 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
         self.run_cli("connect")
         self.run_cli("disconnect")
         self.assertEqual((self.base / "calls").read_text(), "start\nstop\n")
+
+    def test_scutil_connect_passes_exact_service_name(self):
+        self.run_cli("config", "scutil", "Office VPN (work)")
+        self.run_cli("connect")
+        self.run_cli("disconnect")
+        self.assertEqual((self.base / "calls").read_text(),
+                         "--nc start Office VPN (work)\n--nc stop Office VPN (work)\n")
+
+    def test_manual_provider_refuses_connect(self):
+        result = self.run_cli("connect", ok=False)
+        self.assertIn("請在 VPN 客戶端操作連線", result.stderr)
 
     def test_config_failure_is_atomic(self):
         self.run_cli("config", "manual")
