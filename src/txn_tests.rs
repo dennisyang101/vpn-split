@@ -329,3 +329,109 @@ fn conflicting_learned_ip_is_skipped_others_added() {
     assert!(f.via_vpn("198.51.100.2/32"));
     assert_eq!(f.applied().as_deref(), Some("split"));
 }
+
+#[test]
+fn idempotent_reapply_preserves_ownership_without_duplicate_journal() {
+    let f = fx("203.0.113.99/24\n");
+    f.apply().unwrap();
+    f.apply().unwrap();
+    assert!(f.via_vpn("203.0.113.0/24"));
+    assert_eq!(
+        fs::read_to_string(&f.p.state)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("owned="))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn conflict_aborts_before_route_mutation_or_journaling() {
+    let f = fx("203.0.113.0/24\n");
+    f.add_route("203.0.113.0/24 192.0.2.1 UGSc en0\n");
+    assert!(f.apply().is_err());
+    assert_eq!(f.sys.table.lock().unwrap().len(), 4);
+    assert!(!f.p.state.exists());
+    assert!(f.sys.mutations().is_empty());
+}
+
+#[test]
+fn disconnect_cleanup_does_not_recreate_stale_vpn_defaults() {
+    let f = fx("192.0.2.0/24\n");
+    f.apply().unwrap();
+    f.sys.set_ifconfig("");
+    restore_routes(&f.sys, &f.p).unwrap();
+    for dest in ["0.0.0.0/1", "128.0.0.0/1", "192.0.2.0/24"] {
+        assert!(f.route(dest).is_empty());
+    }
+}
+
+#[test]
+fn incremental_add_is_journaled() {
+    let f = fx("*.stg.example\n");
+    f.apply().unwrap();
+    f.apply_learned(&["198.51.100.1/32"]).unwrap();
+    let state = fs::read_to_string(&f.p.state).unwrap();
+    assert_eq!(
+        state
+            .lines()
+            .filter(|l| *l == "owned=198.51.100.1/32")
+            .count(),
+        1
+    );
+    assert_eq!(f.applied().as_deref(), Some("split"));
+}
+
+#[test]
+fn recovered_transaction_retains_exact_ownership() {
+    let f = fx("192.0.2.0/24\n");
+    f.apply().unwrap();
+    let state = fs::read_to_string(&f.p.state)
+        .unwrap()
+        .replace("applied=split", "applied=pending");
+    fs::write(&f.p.state, state).unwrap();
+    f.apply().unwrap();
+    assert_eq!(
+        fs::read_to_string(&f.p.state)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("owned="))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn wildcard_targets_are_learned_subdomain_ips_only() {
+    let f = fx("*.stg.example\n");
+    fs::write(&f.p.learned, "a.stg.example 198.51.100.1\nb.x.stg.example 198.51.100.2\nstg.example 198.51.100.3\nother.example 198.51.100.4\nevilstg.example 198.51.100.5\nc.stg.example bogus\na b.stg.example 6.6.6.6\na;b.stg.example 6.6.6.7\nbad..stg.example 6.6.6.8\n.stg.example 6.6.6.9\nx.stg.example 999.1.1.1\nx.stg.example 01.1.1.1\n").unwrap();
+    let entries = config::entries(&f.p).unwrap();
+    let mut targets = build_targets(&f.sys, &entries).unwrap();
+    targets.extend(journal::learned_targets(&f.p, &entries));
+    assert_eq!(targets, ["198.51.100.1/32", "198.51.100.2/32"]);
+}
+
+#[test]
+fn more_specific_conflict_does_not_mutate_or_acquire_route() {
+    let f = fx("203.0.113.0/24\n");
+    f.add_route("203.0.113.9/32 192.0.2.1 UGSc en0\n");
+    assert!(f.apply().is_err());
+    assert!(!f.p.state.exists());
+    assert_eq!(
+        f.route("203.0.113.9/32"),
+        [Hop {
+            gw: "192.0.2.1".into(),
+            iface: "en0".into()
+        }]
+    );
+    assert!(f.sys.mutations().is_empty());
+}
+
+#[test]
+fn default_rejection_preserves_both_halves() {
+    let f = fx("0.0.0.0/0\n");
+    assert!(f.apply().is_err());
+    assert_eq!(f.sys.table.lock().unwrap().len(), 3);
+    assert!(f.halves_intact());
+}
