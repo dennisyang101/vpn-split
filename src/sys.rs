@@ -17,6 +17,10 @@ pub trait Sys: Send + Sync {
             .map(|out| Some(if out.ok { 0 } else { 1 }))
     }
 
+    fn run_env(&self, prog: &str, args: &[&str], _remove_env: &[&str]) -> io::Result<Out> {
+        self.run(prog, args)
+    }
+
     /// stdout of a successful run; None on spawn failure or non-zero exit.
     fn output(&self, prog: &str, args: &[&str]) -> Option<String> {
         self.run(prog, args).ok().filter(|o| o.ok).map(|o| o.stdout)
@@ -33,6 +37,22 @@ pub struct RealSys;
 impl Sys for RealSys {
     fn status(&self, prog: &str, args: &[&str]) -> io::Result<Option<i32>> {
         Command::new(prog).args(args).status().map(|s| s.code())
+    }
+
+    fn run_env(&self, prog: &str, args: &[&str], remove_env: &[&str]) -> io::Result<Out> {
+        let mut command = Command::new(prog);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        for key in remove_env {
+            command.env_remove(key);
+        }
+        let out = command.output()?;
+        Ok(Out {
+            ok: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        })
     }
     fn run(&self, prog: &str, args: &[&str]) -> io::Result<Out> {
         let out = Command::new(prog)

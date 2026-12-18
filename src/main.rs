@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 mod config;
 mod daemon;
+mod diag;
 mod dns;
 mod entry;
 mod install;
@@ -130,6 +131,17 @@ fn run(args: &[String]) -> CmdResult {
         "mode" => cmd_mode(&p, rest)?,
         "connect" => provider_action(&p, true)?,
         "disconnect" => provider_action(&p, false)?,
+        "info" => print!("{}", diag::info(&sys::RealSys, &p)?),
+        "status" => print!("{}", diag::render_status(&diag::info(&sys::RealSys, &p)?)),
+        "doctor" => diag::doctor(&sys::RealSys, &p)?,
+        "check" => {
+            if rest.len() != 1 {
+                return Err(Failure(String::new(), 1));
+            }
+            diag::check(&sys::RealSys, &rest[0])?;
+        }
+        "health" => diag::health(&sys::RealSys, &p)?,
+        "speedtest" => diag::speedtest(&sys::RealSys, &p, rest)?,
         "routing-plan" => cmd_routing_plan(&sys::RealSys, &p)?,
         "daemon" => daemon::run(&sys::RealSys, p)?,
         "restore" => daemon::restore(&sys::RealSys, &p)?,

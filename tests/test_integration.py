@@ -682,6 +682,18 @@ echo $((n - 1)) > {shlex.quote(str(pending))}''')
         self.env.update(MOCK_UID="0", MOCK_PROCESS="/sbin/launchd")
         self.source('RUN_DIR=$TEST_RUN; daemon_running', ok=False)
 
+    def test_daemon_identity_via_info_cli(self):
+        self.script("ps", 'printf "%s %s\\n" "$MOCK_UID" "$MOCK_PROCESS"')
+        lock = self.base / "run/lock"
+        lock.mkdir(parents=True)
+        (lock / "pid").write_text("12345\n")
+        self.env.update(MOCK_UID="0",
+                        MOCK_PROCESS="/bin/bash /Library/PrivilegedHelperTools/local.vpn-split daemon")
+        self.assertIn("daemon=running\n", self.run_cli("info").stdout)
+        for uid, command in (("501", self.env["MOCK_PROCESS"]), ("0", "/sbin/launchd")):
+            self.env.update(MOCK_UID=uid, MOCK_PROCESS=command)
+            self.assertIn("daemon=stopped\n", self.run_cli("info").stdout)
+
     def test_failed_route_query_preserves_recovery_journal(self):
         state = self.base / "recovery-state"
         journal = "gw=10.8.0.1\niface=utun7\napplied=pending\nremoved=0.0.0.0/1\nowned=192.0.2.0/24\n"
