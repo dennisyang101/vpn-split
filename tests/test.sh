@@ -4,7 +4,7 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/vpn-split-test.XXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT
-export HOME="$TMP/home" VPN_SPLIT_CONF_DIR="$TMP/config with spaces"
+export HOME="$TMP/home" VPN_SPLIT_CONF_DIR="$TMP/config with spaces" VPN_SPLIT_RUN_DIR="$TMP/run"
 mkdir -p "$HOME" "$VPN_SPLIT_CONF_DIR" "$TMP/bin"
 MOCKBIN=$TMP/bin
 export PATH="$MOCKBIN:/usr/bin:/bin"
@@ -14,7 +14,7 @@ CLI=$ROOT/vpn-split
 count=0
 failures=0
 check() { count=$((count+1)); if (( $1 != 0 )); then printf 'FAIL: %s\n' "$2" >&2; failures=$((failures+1)); fi; }
-contains() { printf '%s\n' "$1" | grep -Fqx -- "$2"; }
+contains() { grep -Fqx -- "$2" <<< "$1"; }
 
 # Stub every command that could touch network, host routes, VPN state, or privilege.
 cat >"$MOCKBIN/curl" <<'MOCK'
@@ -266,6 +266,51 @@ TUN_IFACE=''
 if restore_routes; then check 0 'disconnected tunnel cleanup succeeds'; else check 1 'disconnected tunnel cleanup succeeds'; fi
 if [[ -z $(exact_route 0.0.0.0/1) && -z $(exact_route 128.0.0.0/1) && -z $(exact_route 192.0.2.0/24) ]]; then check 0 'disconnect cleanup does not recreate stale VPN defaults'; else check 1 'disconnect cleanup does not recreate stale VPN defaults'; fi
 TUN_IFACE=utun7
+
+# A route the kernel bound to the wrong interface is removed immediately, not left behind.
+reset_routes
+printf '203.0.113.0/24\n' > "$HOSTS"
+(route_add() { printf '%s %s en0\n' "$1" "$2" >> "$route_fixture"; }; apply_split "$GW" "$TUN_IFACE") >/dev/null 2>&1
+if [[ -z $(exact_route 203.0.113.0/24) && $(exact_route 0.0.0.0/1) == "$GW $TUN_IFACE" ]]; then check 0 'misbound route is deleted on failed add'; else check 1 'misbound route is deleted on failed add'; fi
+
+# Wildcard entries: validation, learned-IP targets, and incremental apply.
+if [[ $(normalize '*.Example.COM') == '*.example.com' ]]; then check 0 'wildcard normalization'; else check 1 'wildcard normalization'; fi
+if ! normalize '*.com' >/dev/null 2>&1 && ! normalize 'a.*.example.com' >/dev/null 2>&1; then check 0 'reject TLD and inner wildcards'; else check 1 'reject TLD and inner wildcards'; fi
+LEARNED=$TMP/learned
+printf '*.stg.example\n' > "$HOSTS"
+printf 'a.stg.example 198.51.100.1\nb.x.stg.example 198.51.100.2\nstg.example 198.51.100.3\nother.example 198.51.100.4\nevilstg.example 198.51.100.5\nc.stg.example bogus\n' > "$LEARNED"
+printf 'a b.stg.example 6.6.6.6\na;b.stg.example 6.6.6.7\nbad..stg.example 6.6.6.8\n.stg.example 6.6.6.9\nx.stg.example 999.1.1.1\nx.stg.example 01.1.1.1\n' >> "$LEARNED"
+targets=$(build_targets; learned_targets)
+if [[ $targets == $'198.51.100.1/32\n198.51.100.2/32' ]]; then check 0 'wildcard targets are learned subdomain IPs only'; else check 1 "wildcard targets are learned subdomain IPs only: $targets"; fi
+if [[ $(learned_ip_count .stg.example) == 2 ]]; then check 0 'learned IP count per wildcard'; else check 1 'learned IP count per wildcard'; fi
+if ! check_host '*.stg.example' >/dev/null 2>&1; then check 0 'check refuses wildcard'; else check 1 'check refuses wildcard'; fi
+reset_routes
+: > "$LEARNED"
+if apply_split "$GW" "$TUN_IFACE" && [[ -z $(exact_route 0.0.0.0/1) ]]; then check 0 'wildcard without learned IPs still splits'; else check 1 'wildcard without learned IPs still splits'; fi
+printf 'a.stg.example 198.51.100.1\n' >> "$LEARNED"
+if (restore_routes() { printf 'unexpected restore\n' >&2; return 1; }; apply_split "$GW" "$TUN_IFACE") && [[ $(exact_route 198.51.100.1/32) == "$GW $TUN_IFACE" ]]; then check 0 'learned IP added incrementally without restore'; else check 1 'learned IP added incrementally without restore'; fi
+if [[ $(grep -c '^owned=198.51.100.1/32$' "$STATE") == 1 && $(state_get applied) == split ]]; then check 0 'incremental add is journaled'; else check 1 'incremental add is journaled'; fi
+printf '198.51.100.1/32 192.0.2.1 en0\n' > "$TMP/conflict"
+: > "$LEARNED"; printf '*.stg.example\n' > "$HOSTS"; reset_routes
+apply_split "$GW" "$TUN_IFACE"
+printf 'a.stg.example 198.51.100.1\n' >> "$LEARNED"; cat "$TMP/conflict" >> "$route_fixture"
+printf 'b.stg.example 198.51.100.2\n' >> "$LEARNED"
+if apply_split "$GW" "$TUN_IFACE" && [[ $(exact_route 198.51.100.1/32) == '192.0.2.1 en0' && $(exact_route 198.51.100.2/32) == "$GW $TUN_IFACE" ]]; then check 0 'conflicting learned IP is skipped, others still added'; else check 1 'conflicting learned IP is skipped, others still added'; fi
+rm -f "$STATE"; reset_routes; cat "$TMP/conflict" >> "$route_fixture"
+if apply_split "$GW" "$TUN_IFACE" && [[ $(state_get applied) == split && -z $(exact_route 0.0.0.0/1) ]]; then check 0 'conflicting learned IP does not block a fresh split'; else check 1 'conflicting learned IP does not block a fresh split'; fi
+
+# Resolver files: only marked files are created, rewritten, or removed.
+RESOLVER_DIR=$TMP/resolver; mkdir -p "$RESOLVER_DIR"
+flush_dns() { printf flush >> "$TMP/flushes"; }
+printf 'nameserver 10.0.0.1\n' > "$RESOLVER_DIR/foreign.example"
+printf '%s\nstale\n' "$RESOLVER_MARK" > "$RESOLVER_DIR/old.example"
+sync_resolvers $'stg.example\nforeign.example' 2>/dev/null
+if [[ $(sed -n 3p "$RESOLVER_DIR/stg.example") == "port $DNS_PORT" && ! -e $RESOLVER_DIR/old.example ]]; then check 0 'resolver files synced to wildcard suffixes'; else check 1 'resolver files synced to wildcard suffixes'; fi
+if [[ $(cat "$RESOLVER_DIR/foreign.example") == 'nameserver 10.0.0.1' ]]; then check 0 'foreign resolver file untouched'; else check 1 'foreign resolver file untouched'; fi
+: > "$TMP/flushes"; sync_resolvers 'stg.example'
+if [[ ! -s $TMP/flushes ]]; then check 0 'unchanged resolvers do not flush DNS'; else check 1 'unchanged resolvers do not flush DNS'; fi
+sync_resolvers ''
+if [[ ! -e $RESOLVER_DIR/stg.example && -e $RESOLVER_DIR/foreign.example && -s $TMP/flushes ]]; then check 0 'empty wildcard set removes only managed resolvers'; else check 1 'empty wildcard set removes only managed resolvers'; fi
 
 if (( failures )); then printf 'FAILED %d of %d assertions\n' "$failures" "$count" >&2; exit 1; fi
 printf 'PASS %d assertions (all external network, provider, privilege, and route commands mocked)\n' "$count"

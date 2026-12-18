@@ -8,6 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "vpn-split"
+SERVICE = ROOT / "lib/routing-service.sh"
 
 
 class Integration(unittest.TestCase):
@@ -23,6 +24,7 @@ class Integration(unittest.TestCase):
         self.bin.mkdir()
         self.env = dict(os.environ, HOME=str(self.home), VPN_SPLIT_CONF_DIR=str(self.conf),
                         VPN_SPLIT_UID=str(os.getuid()), PLUGIN_DIR=str(self.plugin),
+                        VPN_SPLIT_RUN_DIR=str(self.base / "run"),
                         CALL_LOG=str(self.base / "calls"), PATH=f"{self.bin}:{os.environ['PATH']}",
                         CURL_MODE="fail", VPN_MODE="none")
         self.script("defaults", 'printf "%s\\n" "$PLUGIN_DIR"')
@@ -57,8 +59,8 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
             self.assertNotEqual(result.returncode, 0)
         return result
 
-    def source(self, code, ok=True):
-        result = subprocess.run(["/bin/bash", "-c", 'source "$1"; ' + code, "test", str(CLI)],
+    def source(self, code, ok=True, path=CLI):
+        result = subprocess.run(["/bin/bash", "-c", 'source "$1"; ' + code, "test", str(path)],
                                 env=self.env, capture_output=True, text=True, timeout=15)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -509,6 +511,13 @@ if [ "$3" = 192.0.2.80 ]; then printf 'interface: %s\\n' "$ECHO_IFACE"; else pri
 區網 IP：192.0.2.44（en0）
 """)
 
+    def test_wildcard_entries_show_learned_count(self):
+        out = self.menu("domain=*.stg.example wildcard 3\n")
+        self.assertIn("* *.stg.example\n--萬用網域，解析時自動加入 | disabled=true\n--已學到 3 個 IP | disabled=true", out)
+        self.assertIn('param1=remove param2="*.stg.example"', out)
+        text = "iface=utun4\ndomain=*.stg.example wildcard 2\n"
+        self.assertIn("  * 萬用  *.stg.example  已學到 2 個 IP\n", self.source(f"render_status <<< {shlex.quote(text)}").stdout)
+
     def test_status_spells_out_unapplied_state_and_failed_probe(self):
         out = self.render(connected="no", iface="", applied_mode="none", daemon="stopped",
                           current_ip="", current_iface="", current_ms="", vpn_ip="")
@@ -557,14 +566,14 @@ printf 'default 192.0.2.1 UGScg en0\\ndefault link#21 UCSIg bridge100 !\\n0/1 10
 n=$(cat {shlex.quote(str(pending))}); [ "$n" -gt 0 ] || exit 113
 echo $((n - 1)) > {shlex.quote(str(pending))}''')
         pending.write_text("3\n")
-        self.source("sleep() { :; }; wait_service_unloaded")
+        self.source("sleep() { :; }; wait_service_unloaded", path=SERVICE)
         self.assertEqual(pending.read_text(), "0\n")
         pending.write_text("1000\n")
-        self.source("sleep() { :; }; wait_service_unloaded", ok=False)
+        self.source("sleep() { :; }; wait_service_unloaded", ok=False, path=SERVICE)
 
     def test_launchd_query_error_is_not_treated_as_unloaded(self):
         self.script("launchctl", "exit 99")
-        self.source("wait_service_unloaded", ok=False)
+        self.source("wait_service_unloaded", ok=False, path=SERVICE)
 
     def test_uninstall_wait_failure_keeps_helper_and_plist(self):
         self.script("launchctl", "exit 0")
@@ -572,8 +581,8 @@ echo $((n - 1)) > {shlex.quote(str(pending))}''')
         plist.write_text("fixture")
         self.env["TEST_PLIST"] = str(plist)
         self.env["TEST_STATE"] = str(self.base / "no-state")
-        code = 'PLIST=$TEST_PLIST; STATE=$TEST_STATE; ROOT_BIN=$HOME/no-helper; sudo() { printf "sudo:%s\\n" "$*" >> "$CALL_LOG"; }; wait_service_unloaded() { printf "wait\\n" >> "$CALL_LOG"; return 1; }; cmd_uninstall_routing'
-        self.source(code, ok=False)
+        code = 'PLIST=$TEST_PLIST; STATE=$TEST_STATE; ROOT_BIN=$HOME/no-helper; sudo() { printf "sudo:%s\\n" "$*" >> "$CALL_LOG"; }; wait_service_unloaded() { printf "wait\\n" >> "$CALL_LOG"; return 1; }; uninstall_routing'
+        self.source(code, ok=False, path=SERVICE)
         log = (self.base / "calls").read_text()
         self.assertIn("sudo:launchctl bootout", log)
         self.assertIn("wait\n", log)
@@ -582,19 +591,35 @@ echo $((n - 1)) > {shlex.quote(str(pending))}''')
 
     def test_missing_service_is_idempotent_but_query_errors_are_not(self):
         self.script("launchctl", "exit 113")
-        self.source("stop_routing_service")
+        self.source("stop_routing_service", path=SERVICE)
         self.assertFalse((self.base / "calls").exists())
         self.script("launchctl", "exit 99")
-        self.source("stop_routing_service", ok=False)
+        self.source("stop_routing_service", ok=False, path=SERVICE)
         self.assertFalse((self.base / "calls").exists())
 
     def test_reinstall_wait_timeout_does_not_replace_helper_or_bootstrap(self):
         self.run_cli("add", "example.org")
         self.script("launchctl", "exit 0")
         self.script("sudo", 'printf "%s\\n" "$*" >> "$CALL_LOG"')
-        self.source("sleep() { :; }; cmd_install_routing", ok=False)
+        self.source("sleep() { :; }; install_routing", ok=False, path=SERVICE)
         calls = (self.base / "calls").read_text().splitlines()
         self.assertEqual(calls, ["launchctl bootout system/local.vpn-split"])
+
+    def test_routing_flags_reach_service_helpers(self):
+        self.run_cli("add", "example.org")
+        self.script("launchctl", 'printf "launchctl %s\\n" "$*" >> "$CALL_LOG"; [ "$1" = print ] && exit 113; exit 0')
+        self.script("plutil", "exit 0")
+        self.script("sudo", 'printf "sudo %s\\n" "$*" >> "$CALL_LOG"')
+        env = dict(self.env, VPN_SPLIT_BIN_DIR=str(self.base / "bin"))
+        result = subprocess.run([str(ROOT / "install.command"), "--routing"], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.base / "calls").read_text()
+        self.assertIn(f"sudo install -S -m 755 -o root -g wheel {ROOT / 'vpn-split-dns'} /Library/PrivilegedHelperTools/local.vpn-split-dns", calls)
+        self.assertIn("sudo launchctl bootstrap system /Library/LaunchDaemons/local.vpn-split.plist", calls)
+        (self.base / "calls").unlink()
+        result = subprocess.run([str(ROOT / "uninstall.command"), "--routing"], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sudo rm -f /Library/LaunchDaemons/local.vpn-split.plist", (self.base / "calls").read_text())
 
     def test_secure_config_rejects_symlinks_and_writable_files(self):
         self.run_cli("add", "example.org")
@@ -672,11 +697,13 @@ echo $((n - 1)) > {shlex.quote(str(pending))}''')
         self.assertEqual((self.conf / "hosts.txt").read_bytes(), before)
         self.assertEqual((self.conf / "mode").read_text(), "full\n")
         self.assertEqual((self.home / ".local/bin/vpn-split").read_bytes(), CLI.read_bytes())
+        self.assertEqual((self.home / ".local/bin/vpn-split-dns").read_bytes(), (ROOT / "vpn-split-dns").read_bytes())
         self.assertTrue((self.plugin / "vpn-split.1m.sh").is_file())
         result = subprocess.run([str(ROOT / "uninstall.command")], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.home / ".local/bin/vpn-split").exists())
+        self.assertFalse((self.home / ".local/bin/vpn-split-dns").exists())
         self.assertFalse((self.plugin / "vpn-split.1m.sh").exists())
         self.assertEqual((self.conf / "hosts.txt").read_bytes(), before)
         self.assertFalse((self.base / "calls").exists(), "installer invoked privilege or host networking")

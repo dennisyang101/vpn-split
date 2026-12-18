@@ -12,5 +12,7 @@ mkdir -p "$BIN_DIR" "$CONF_DIR" "$PLUGIN_DIR"
 [[ -f $CONF_DIR/hosts.txt ]] || printf 'speed.cloudflare.com\napi.ipify.org\n' > "$CONF_DIR/hosts.txt"
 [[ -f $CONF_DIR/mode ]] || printf 'split\n' > "$CONF_DIR/mode"
 install -m 755 "$ROOT/vpn-split" "$BIN_DIR/vpn-split"
+install -m 755 "$ROOT/vpn-split-dns" "$BIN_DIR/vpn-split-dns"
 install -m 755 "$ROOT/vpn-split.1m.sh" "$PLUGIN_DIR/vpn-split.1m.sh"
-if [[ $routing == yes ]]; then "$BIN_DIR/vpn-split" install-routing; else printf 'User CLI and SwiftBar plugin installed. No daemon or privileged routes installed.\n'; fi
+# shellcheck source=lib/routing-service.sh
+if [[ $routing == yes ]]; then (set +e; source "$ROOT/lib/routing-service.sh" && install_routing); else printf 'User CLI and SwiftBar plugin installed. No daemon or privileged routes installed.\n'; fi
