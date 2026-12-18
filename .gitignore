@@ -11,3 +11,5 @@ state
 artifacts/
 __pycache__/
 *.pyc
+/target
+dist/
