@@ -567,6 +567,14 @@ if [ "$3" = 192.0.2.80 ]; then printf 'interface: %s\\n' "$ECHO_IFACE"; else pri
         self.source("tunnel", ok=False)
         self.run_cli("routing-plan", ok=False)
 
+    def test_routing_plan_reports_tunnel_and_targets(self):
+        self.run_cli("add", "192.0.2.0/24", "*.corp.example")
+        self.env["VPN_MODE"] = "supported"
+        out = self.run_cli("routing-plan").stdout
+        self.assertEqual(out, "tunnel=10.8.0.1 utun7\nmode=split\n192.0.2.0/24\n")
+        self.env["VPN_MODE"] = "mismatch"
+        self.assertIn("未偵測到支援的互補", self.run_cli("routing-plan", ok=False).stderr)
+
     def test_interface_scoped_defaults_do_not_count_as_default_route(self):
         # VM/container bridges add ifscope defaults (flag I) beside the real one.
         self.script("netstat", '''printf 'Routing tables\\nInternet:\\nDestination Gateway Flags Netif Expire\\n'

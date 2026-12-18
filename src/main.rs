@@ -2,8 +2,10 @@
 mod config;
 mod dns;
 mod entry;
+mod journal;
 mod routes;
 mod sys;
+mod txn;
 
 use config::{EditAction, Mode, Paths, Provider};
 use std::process::{Command, ExitCode};
@@ -85,6 +87,21 @@ fn provider_action(p: &Paths, start: bool) -> CmdResult {
     }
 }
 
+pub fn cmd_routing_plan(sys: &dyn sys::Sys, p: &Paths) -> CmdResult {
+    let hop = routes::tunnel(sys, journal::journaled_hop(p))
+        .map_err(|_| "未偵測到支援的互補 /1 point-to-point utun VPN")?;
+    println!(
+        "tunnel={} {}\nmode={}",
+        hop.gw,
+        hop.iface,
+        config::mode(p)?.as_str()
+    );
+    let entries = config::entries(p)?;
+    print_lines(&txn::build_targets(sys, &entries)?);
+    print_lines(&journal::learned_targets(p, &entries));
+    Ok(())
+}
+
 fn run(args: &[String]) -> CmdResult {
     let p = Paths::from_env(euid());
     let cmd = args.first().map(String::as_str).unwrap_or("help");
@@ -98,6 +115,7 @@ fn run(args: &[String]) -> CmdResult {
         "mode" => cmd_mode(&p, rest)?,
         "connect" => provider_action(&p, true)?,
         "disconnect" => provider_action(&p, false)?,
+        "routing-plan" => cmd_routing_plan(&sys::RealSys, &p)?,
         _ => {
             eprintln!("{USAGE}");
             return Err(Failure(String::new(), 2));
