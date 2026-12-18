@@ -518,6 +518,18 @@ if [ "$3" = 192.0.2.80 ]; then printf 'interface: %s\\n' "$ECHO_IFACE"; else pri
         self.env["VPN_MODE"] = "mismatch"
         self.assertIn("未偵測到支援的互補", self.run_cli("routing-plan", ok=False).stderr)
 
+    def test_launchd_queries_stay_quiet(self):
+        self.run_cli("add", "example.org")
+        self.script("launchctl", '[ "$1" = print ] || exit 0; echo SERVICE-DUMP; echo NOT-FOUND >&2; exit 113')
+        self.script("plutil", "exit 0")
+        self.script("sudo", "exit 0")
+        env = dict(self.env, VPN_SPLIT_BIN_DIR=str(self.base / "bin"))
+        for verb in ("install", "uninstall"):
+            result = subprocess.run(self.installer(verb, "--routing"), env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("SERVICE-DUMP", result.stdout + result.stderr)
+            self.assertNotIn("NOT-FOUND", result.stdout + result.stderr)
+
     def test_routing_flags_reach_service_helpers(self):
         self.run_cli("add", "example.org")
         self.script("launchctl", 'printf "launchctl %s\\n" "$*" >> "$CALL_LOG"; [ "$1" = print ] && exit 113; exit 0')

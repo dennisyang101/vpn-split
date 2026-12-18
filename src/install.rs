@@ -30,7 +30,7 @@ fn command(s: &dyn Sys, prog: &str, args: &[&str]) -> CmdResult {
 
 fn stop(s: &dyn Sys, sleep: &dyn Fn(Duration)) -> CmdResult {
     let query = || {
-        s.status("launchctl", &["print", SERVICE])
+        s.quiet_status("launchctl", &["print", SERVICE])
             .map_err(|e| e.to_string())
     };
     match query()? {

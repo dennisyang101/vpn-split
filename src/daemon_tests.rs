@@ -194,3 +194,33 @@ fn wait_returns_on_stop_flag() {
     STOP.store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(start.elapsed() < Duration::from_secs(1));
 }
+
+#[test]
+fn learn_arriving_mid_tick_is_not_acked_until_routed() {
+    let mut f = fx("*.corp.example\n");
+    f.daemon.cycle(&f.sys, Vec::new()).unwrap();
+    let (ack, done) = mpsc::channel();
+    let learned = f.daemon.p.learned.clone();
+    let tx = f.learn_tx.clone();
+    // Skip tunnel detection's netstat so the Learn lands after the tick read the learned file.
+    *f.sys.on_netstat.lock().unwrap() = Some((
+        1,
+        Box::new(move || {
+            fs::write(&learned, "a.corp.example 198.51.100.9\n").unwrap();
+            tx.send(Learn {
+                ips: vec!["198.51.100.9".parse().unwrap()],
+                ack,
+            })
+            .unwrap();
+        }),
+    ));
+    f.daemon.cycle(&f.sys, Vec::new()).unwrap();
+    assert!(done.try_recv().is_err(), "acked before the IP was routed");
+    let acks = f.daemon.wait(Duration::from_secs(1));
+    f.daemon.cycle(&f.sys, acks).unwrap();
+    done.recv_timeout(Duration::from_millis(10)).unwrap();
+    assert_eq!(
+        exact(&f.sys.table.lock().unwrap(), "198.51.100.9/32").len(),
+        1
+    );
+}

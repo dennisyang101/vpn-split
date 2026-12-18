@@ -295,6 +295,15 @@ impl Daemon {
         }
     }
 
+    /// One control-loop pass. Only Learns queued before the tick starts are acked after it;
+    /// one arriving mid-tick may postdate the tick's read of the learned file.
+    pub fn cycle(&mut self, sys: &dyn Sys, mut acks: Vec<Sender<()>>) -> Result<(), String> {
+        acks.extend(self.wait(Duration::ZERO));
+        let result = self.tick(sys);
+        Self::ack(acks);
+        result
+    }
+
     pub fn ack(acks: Vec<Sender<()>>) {
         for ack in acks {
             let _ = ack.send(());
@@ -336,17 +345,10 @@ fn control_loop(sys: &dyn Sys, daemon: &mut Daemon) -> Result<(), String> {
     if pending {
         txn::restore_routes(sys, &daemon.p)?;
     }
+    let mut acks = Vec::new();
     while !STOP.load(Ordering::SeqCst) {
-        let result = daemon.tick(sys);
-        let acks = daemon.wait(Duration::ZERO);
-        Daemon::ack(acks);
-        result?;
-        let acks = daemon.wait(TICK);
-        if !acks.is_empty() {
-            let result = daemon.tick(sys);
-            Daemon::ack(acks);
-            result?;
-        }
+        daemon.cycle(sys, std::mem::take(&mut acks))?;
+        acks = daemon.wait(TICK);
     }
     Ok(())
 }

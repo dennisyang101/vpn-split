@@ -21,6 +21,11 @@ pub trait Sys: Send + Sync {
         self.run(prog, args)
     }
 
+    /// Exit code with stdout/stderr discarded, for status queries whose output the user shouldn't see.
+    fn quiet_status(&self, prog: &str, args: &[&str]) -> io::Result<Option<i32>> {
+        self.status(prog, args)
+    }
+
     /// stdout of a successful run; None on spawn failure or non-zero exit.
     fn output(&self, prog: &str, args: &[&str]) -> Option<String> {
         self.run(prog, args).ok().filter(|o| o.ok).map(|o| o.stdout)
@@ -35,6 +40,16 @@ pub trait Sys: Send + Sync {
 pub struct RealSys;
 
 impl Sys for RealSys {
+    fn quiet_status(&self, prog: &str, args: &[&str]) -> io::Result<Option<i32>> {
+        let status = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        Ok(status.code())
+    }
+
     fn status(&self, prog: &str, args: &[&str]) -> io::Result<Option<i32>> {
         Command::new(prog).args(args).status().map(|s| s.code())
     }
@@ -76,6 +91,8 @@ pub mod fake {
     use std::net::Ipv4Addr;
     use std::sync::Mutex;
 
+    pub type Hook = Box<dyn FnOnce() + Send>;
+
     /// In-memory routing table that `route add/delete` mutate, with per-target failure injection.
     #[derive(Default)]
     pub struct FakeSys {
@@ -87,6 +104,8 @@ pub mod fake {
         /// Targets the "kernel" binds to en0 regardless of gateway (VPN flap).
         pub wrong_iface: Mutex<HashSet<String>>,
         netstat_fails: Mutex<bool>,
+        /// Runs once on the netstat call after skipping `.0` calls, to inject events mid-transaction.
+        pub on_netstat: Mutex<Option<(usize, Hook)>>,
         pub calls: Mutex<Vec<String>>,
     }
 
@@ -123,6 +142,19 @@ pub mod fake {
         }
 
         fn netstat(&self) -> Out {
+            let hook = {
+                let mut slot = self.on_netstat.lock().unwrap();
+                match slot.as_mut() {
+                    Some((skip, _)) if *skip > 0 => {
+                        *skip -= 1;
+                        None
+                    }
+                    _ => slot.take(),
+                }
+            };
+            if let Some((_, hook)) = hook {
+                hook();
+            }
             if *self.netstat_fails.lock().unwrap() {
                 return Out::default();
             }
