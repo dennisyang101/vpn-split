@@ -1,0 +1,269 @@
+#!/usr/bin/python3 -I
+"""DNS forwarder for vpn-split wildcard entries. Started by the root daemon: vpn-split-dns RUN_DIR PORT."""
+import ipaddress
+import os
+import re
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+UPSTREAM_TTL = 10
+ROUTE_WAIT = 3.0
+LABEL = re.compile(r"[a-z0-9_-]{1,63}")
+_lock = threading.Lock()
+_learned = set()
+_scutil_cache = (0.0, "")
+
+
+def read_name(msg, off):
+    """Return (lowercase name, offset after the name), following compression pointers."""
+    labels, end, hops = [], None, 0
+    while True:
+        length = msg[off]
+        if length & 0xC0 == 0xC0:
+            if hops > 16:
+                raise ValueError("compression loop")
+            hops += 1
+            end = off + 2 if end is None else end
+            off = struct.unpack(">H", msg[off:off + 2])[0] & 0x3FFF
+            continue
+        if length == 0:
+            return ".".join(labels).lower(), (off + 1 if end is None else end)
+        labels.append(msg[off + 1:off + 1 + length].decode("ascii", "replace"))
+        off += 1 + length
+
+
+def question(msg):
+    """Return (qname, offset after the single question)."""
+    if len(msg) < 12 or struct.unpack(">H", msg[4:6])[0] != 1:
+        raise ValueError("expected one question")
+    name, off = read_name(msg, 12)
+    return name, off + 4
+
+
+def a_records(msg):
+    """IPv4 addresses from the answer section of a NOERROR response."""
+    if len(msg) < 12 or msg[3] & 0x0F:
+        return []
+    qd, an = struct.unpack(">HH", msg[4:8])
+    off, ips = 12, []
+    for _ in range(qd):
+        off = read_name(msg, off)[1] + 4
+    for _ in range(an):
+        off = read_name(msg, off)[1]
+        rtype, rclass, _, rdlen = struct.unpack(">HHIH", msg[off:off + 10])
+        off += 10
+        if rtype == 1 and rclass == 1 and rdlen == 4:
+            ips.append(socket.inet_ntoa(msg[off:off + 4]))
+        off += rdlen
+    return ips
+
+
+def routable(ip):
+    addr = ipaddress.IPv4Address(ip)
+    return not (addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved)
+
+
+def matches(name, suffixes):
+    """Only well-formed hostnames qualify; learned names are written line-by-line for the root daemon."""
+    if not all(LABEL.fullmatch(label) for label in name.split(".")):
+        return False
+    return any(name.endswith("." + suffix) for suffix in suffixes)
+
+
+def servfail(query):
+    _, end = question(query)
+    flags = 0x8080 | (struct.unpack(">H", query[2:4])[0] & 0x0100) | 2
+    return query[:2] + struct.pack(">HHHHH", flags, 1, 0, 0, 0) + query[12:end]
+
+
+def parse_upstreams(text, name, port):
+    """Nameservers of the longest-domain resolver covering `name` (a VPN's split DNS), else the default one."""
+    best, default = (-1, []), []
+    for block in text.split("DNS configuration (for scoped queries)")[0].split("resolver #")[1:]:
+        fields = [line.strip().split(":", 1) for line in block.splitlines() if ":" in line]
+        servers = [value.strip() for key, value in fields if key.strip().startswith("nameserver[")]
+        domain = next((value.strip().lower() for key, value in fields if key.strip() == "domain"), None)
+        own = any(key.strip() == "port" and value.strip() == str(port) for key, value in fields)
+        if not servers or own:
+            continue
+        if domain is None:
+            default = default or servers
+        elif (name == domain or name.endswith("." + domain)) and len(domain) > best[0]:
+            best = (len(domain), servers)
+    return best[1] or default
+
+
+def upstreams(name, port):
+    global _scutil_cache
+    stamp, text = _scutil_cache
+    if not text or time.monotonic() - stamp > UPSTREAM_TTL:
+        text = subprocess.run(["/usr/sbin/scutil", "--dns"], capture_output=True, text=True, timeout=5).stdout
+        _scutil_cache = (time.monotonic(), text)
+    return parse_upstreams(text, name, port)
+
+
+def exchange(server, query):
+    family, kind, proto, _, addr = socket.getaddrinfo(server, 53, type=socket.SOCK_DGRAM, flags=socket.AI_NUMERICHOST)[0]
+    with socket.socket(family, kind, proto) as sock:
+        sock.settimeout(2)
+        sock.sendto(query, addr)
+        while True:
+            reply, _ = sock.recvfrom(65535)
+            if reply[:2] == query[:2]:
+                break
+    if reply[2] & 0x02:  # truncated: retry over TCP, keeping the truncated answer if that fails
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                sock.settimeout(3)
+                sock.connect(addr)
+                sock.sendall(struct.pack(">H", len(query)) + query)
+                size = struct.unpack(">H", recv_exact(sock, 2))[0]
+                reply = recv_exact(sock, size)
+        except OSError:
+            pass
+    return reply
+
+
+def recv_exact(sock, size):
+    data = b""
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise ConnectionError("short read")
+        data += chunk
+    return data
+
+
+def read_lines(path):
+    try:
+        with open(path) as handle:
+            return [line.strip() for line in handle if line.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def wake(run_dir):
+    try:
+        fd = os.open(os.path.join(run_dir, "wake"), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        os.write(fd, b"x")
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def learn(run_dir, name, ips):
+    """Record new name/IP pairs for the daemon and return the IPs that were new."""
+    with _lock:
+        fresh = [ip for ip in ips if (name, ip) not in _learned]
+        if not fresh:
+            return []
+        with open(os.path.join(run_dir, "learned"), "a") as handle:
+            handle.writelines("%s %s\n" % (name, ip) for ip in fresh)
+        _learned.update((name, ip) for ip in fresh)
+    wake(run_dir)
+    return fresh
+
+
+def route_iface(ip):
+    out = subprocess.run(["/sbin/route", "-n", "get", ip], capture_output=True, text=True, timeout=2).stdout
+    for line in out.splitlines():
+        if line.strip().startswith("interface:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+def wait_for_routes(run_dir, ips):
+    """In split mode, hold the answer until the daemon routes every IP through the tunnel."""
+    if "applied=split" not in read_lines(os.path.join(run_dir, "state")):
+        return
+    deadline = time.monotonic() + ROUTE_WAIT
+    pending = set(ips)
+    while pending and time.monotonic() < deadline:
+        pending = {ip for ip in pending if not route_iface(ip).startswith("utun")}
+        if pending:
+            time.sleep(0.1)
+
+
+def resolve(run_dir, port, query):
+    name, _ = question(query)
+    reply = None
+    for server in upstreams(name, port):
+        try:
+            reply = exchange(server, query)
+            break
+        except OSError:
+            continue
+    if reply is None:
+        return servfail(query)
+    if matches(name, read_lines(os.path.join(run_dir, "wildcards"))):
+        try:
+            ips = [ip for ip in a_records(reply) if routable(ip)]
+            # Only fresh IPs wait: one the daemon could not route must not stall every later lookup.
+            fresh = learn(run_dir, name, ips) if ips else []
+            if fresh:
+                wait_for_routes(run_dir, fresh)
+        except Exception as error:  # the answer itself is still valid
+            print("vpn-split-dns: %s: %r" % (name, error), file=sys.stderr)
+    return reply
+
+
+def answer(server, query):
+    try:
+        return resolve(server.run_dir, server.server_address[1], query)
+    except (ValueError, IndexError, struct.error):
+        return None  # malformed query: drop it
+    except Exception as error:
+        print("vpn-split-dns: %r" % error, file=sys.stderr)
+        return servfail(query)
+
+
+class UDPHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, sock = self.request
+        reply = answer(self.server, data)
+        if reply is not None:
+            sock.sendto(reply, self.client_address)
+
+
+class TCPHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            size = struct.unpack(">H", recv_exact(self.request, 2))[0]
+            reply = answer(self.server, recv_exact(self.request, size))
+            if reply is not None:
+                self.request.sendall(struct.pack(">H", len(reply)) + reply)
+        except OSError:
+            pass  # client went away
+
+
+class UDPServer(socketserver.ThreadingUDPServer):
+    daemon_threads = True
+
+
+class TCPServer(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main(run_dir, port):
+    udp = UDPServer(("127.0.0.1", port), UDPHandler)
+    tcp = TCPServer(("127.0.0.1", port), TCPHandler)
+    udp.run_dir = tcp.run_dir = run_dir
+    _learned.update(tuple(line.split(" ", 1)) for line in read_lines(os.path.join(run_dir, "learned")))
+    with open(os.path.join(run_dir, "dns.ready"), "w") as handle:
+        handle.write("%d\n" % os.getpid())
+    threading.Thread(target=udp.serve_forever, daemon=True).start()
+    tcp.serve_forever()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], int(sys.argv[2]))

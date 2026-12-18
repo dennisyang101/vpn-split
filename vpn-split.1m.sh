@@ -19,7 +19,7 @@ for path in "$BIN" "$SELF" "$CONF_DIR"; do
 done
 [[ -x $BIN ]] || { printf 'VPN ? | sfimage=questionmark.circle\n---\n找不到 CLI\n'; exit 0; }
 if [[ ${1:-} == add ]]; then
-  input=$(/usr/bin/osascript -e 'text returned of (display dialog "分流模式下走 VPN 的網域、網址、IPv4 或網段：" default answer "" with title "vpn-split")' 2>/dev/null) || exit 0
+  input=$(/usr/bin/osascript -e 'text returned of (display dialog "分流模式下走 VPN 的網域（可用 *.example.com）、網址、IPv4 或網段：" default answer "" with title "vpn-split")' 2>/dev/null) || exit 0
   [[ -n $input ]] || exit 0
   message=$("$BIN" add "$input" 2>&1)
   /usr/bin/osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "vpn-split"' -e 'end run' "$message" >/dev/null 2>&1 || :
@@ -100,12 +100,13 @@ targets=0
 while IFS= read -r line; do
   [[ $line == domain=* ]] || continue
   read -r name path ip <<< "${line#domain=}"
-  [[ $name =~ ^[a-z0-9./-]+$ ]] || continue
+  [[ $name =~ ^(\*\.)?[a-z0-9./-]+$ ]] || continue
   targets=1
-  case $path in vpn) mark='✓'; how='目前走 VPN';; direct) mark='✗'; how='目前直連';; *) mark='?'; how='路徑不明';; esac
+  case $path in vpn) mark='✓'; how='目前走 VPN';; direct) mark='✗'; how='目前直連';; wildcard) mark='*'; how='萬用網域，解析時自動加入';; *) mark='?'; how='路徑不明';; esac
   printf '%s %s\n' "$mark" "$name"
   printf -- '--%s | disabled=true\n' "$how"
-  printf -- '--伺服器 IP：%s | disabled=true\n' "$ip"
+  if [[ $path == wildcard ]]; then printf -- '--已學到 %s 個 IP | disabled=true\n' "$ip"
+  else printf -- '--伺服器 IP：%s | disabled=true\n' "$ip"; fi
   if [[ $routing_kind == external ]]; then printf '%s\n' '--無法移除（VPN App 管理路由） | disabled=true'
   else printf -- '--從清單移除 | bash=%s param1=remove param2=%s terminal=false refresh=true\n' "$(quote "$BIN")" "$(quote "$name")"; fi
 done <<< "$info"

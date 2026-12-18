@@ -7,9 +7,16 @@ HOSTS=$CONF_DIR/hosts.txt
 CONFIG=$CONF_DIR/provider.conf
 MODE_FILE=$CONF_DIR/mode
 RUN_DIR=/var/run/vpn-split
+# Tests isolate user-side reads from the live daemon; root always uses the fixed path.
+((EUID == 0)) || RUN_DIR=${VPN_SPLIT_RUN_DIR:-$RUN_DIR}
 STATE=$RUN_DIR/state
 ROOT_BIN=/Library/PrivilegedHelperTools/local.vpn-split
-PLIST=/Library/LaunchDaemons/local.vpn-split.plist
+DNS_BIN=/Library/PrivilegedHelperTools/local.vpn-split-dns
+DNS_PORT=53535
+RESOLVER_DIR=/etc/resolver
+RESOLVER_MARK='# managed by vpn-split'
+LEARNED=$RUN_DIR/learned
+WILDCARDS=$RUN_DIR/wildcards
 SPEED_HOST=speed.cloudflare.com
 ECHO_HOST=api.ipify.org
 HALVES=(0.0.0.0/1 128.0.0.0/1)
@@ -39,16 +46,17 @@ valid_domain() {
     rest=${rest#*.}
   done
 }
+valid_wildcard() { [[ $1 == '*.'* ]] && valid_domain "${1#\*.}"; }
 normalize() {
   local value=$1
   value=$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')
   if [[ $value == http://* || $value == https://* ]]; then
     value=${value#*://}; value=${value%%[/?#]*}; value=${value%%:*}
   fi
-  if valid_ip "$value" || valid_cidr "$value" || valid_domain "$value"; then
+  if valid_ip "$value" || valid_cidr "$value" || valid_domain "$value" || valid_wildcard "$value"; then
     printf '%s\n' "$value"
   else
-    fail "無效的網域、IPv4 或 CIDR：$1"
+    fail "無效的網域、*.萬用網域、IPv4 或 CIDR：$1"
   fi
 }
 canonical() {
@@ -251,11 +259,41 @@ restore_routes() {
   tmp=$STATE.restored
   printf 'gw=%s\niface=%s\napplied=full\n' "$gw" "$iface" > "$tmp" && chmod 644 "$tmp" && mv "$tmp" "$STATE"
 }
+wildcard_suffixes() { awk '/^\*\./ {print substr($0, 3)}'; }
+# Prints learned "name ip" pairs whose name is under a listed wildcard suffix.
+learned_pairs() {
+  local suffixes
+  suffixes=$(entries | wildcard_suffixes) || return
+  [[ -n $suffixes && -f $LEARNED ]] || return 0
+  awk 'function ipv4(s,  a, i) {
+      if (split(s, a, ".") != 4) return 0
+      for (i = 1; i <= 4; i++) if (a[i] !~ /^(0|[1-9][0-9]{0,2})$/ || a[i] > 255) return 0
+      return 1
+    }
+    NR==FNR {s[$0]=1; next}
+    NF==2 && $1 ~ /^([a-z0-9_-]+\.)+[a-z0-9_-]+$/ && ipv4($2) {
+      n=$1; while ((i=index(n, ".")) > 0) {n=substr(n, i+1); if (n in s) {print; next}}
+    }' <(printf '%s\n' "$suffixes") "$LEARNED"
+}
+learned_ip_count() {
+  learned_pairs | awk -v s="$1" 'substr($1, length($1) - length(s) + 1) == s && !seen[$2]++ {n++} END {print n+0}'
+}
+learned_targets() {
+  local ip
+  while read -r _ ip; do if valid_ip "$ip"; then canonical "$ip"; fi; done < <(learned_pairs)
+}
+# Learned IPs are best-effort: one already routed elsewhere (e.g. the VPN endpoint) is skipped, not fatal.
+drop_conflicts() {
+  local table
+  table=$(route_table) || return
+  awk -v own="$1 $2" 'NR==FNR {if ($1 ~ /\/32$/ && $2" "$3 != own) bad[$1]=1; next} NF && !($0 in bad)' <(printf '%s\n' "$table") -
+}
 build_targets() {
   local host ip
   entries >/dev/null || return
   while IFS= read -r host; do
-    if valid_ip "$host" || valid_cidr "$host"; then canonical "$host"
+    if valid_wildcard "$host"; then continue
+    elif valid_ip "$host" || valid_cidr "$host"; then canonical "$host"
     else
       ip=$(resolve "$host")
       [[ -n $ip ]] || { fail "網域解析失敗：$host，保留 VPN 原路由"; return 1; }
@@ -272,8 +310,43 @@ route_conflicts() {
     {split($1,r,"/"); n=ipnum(r[1]); if(r[2]>=t[2] && n>=base && n<base+size && ($2!=gw || $3!=iface)) {bad=1}}
     END {exit bad}' <<< "$table"
 }
+# Prints lines of $2 that are absent from $1.
+missing_from() { awk 'NR==FNR {s[$0]=1; next} NF && !($0 in s)' <(printf '%s\n' "$1") <(printf '%s\n' "$2"); }
+targets_intact() {
+  local table
+  table=$(route_table) || return
+  awk -v own="$1 $2" -v halves="${HALVES[*]}" '
+    NR==FNR {r[$1]=r[$1] ($2" "$3) "|"; next}
+    NF && r[$0] != own "|" {bad=1}
+    END {n=split(halves, h, " "); for (i=1; i<=n; i++) if (h[i] in r) bad=1; exit bad}' <(printf '%s\n' "$table") - <<< "$3"
+}
+# Never overwrite pre-existing routes, even ones that happen to use the VPN.
+check_targets() {
+  local gw=$1 iface=$2 target actual
+  for target in $3; do
+    route_conflicts "$target" "$gw" "$iface" || { fail "目標包含其他路由：$target"; return 1; }
+    actual=$(exact_route "$target")
+    [[ -z $actual || $actual == "$gw $iface" ]] || { fail "路由衝突：$target"; return 1; }
+  done
+}
+# Callers roll back with restore_routes when this fails.
+add_targets() {
+  local gw=$1 iface=$2 target actual
+  for target in $3; do
+    journal desired "$target" || return 1
+    [[ -z $(exact_route "$target") ]] || continue
+    journal owned "$target" || return 1
+    if ! route_add "$target" "$gw"; then fail "新增路由失敗：$target"; return 1; fi
+    actual=$(exact_route "$target")
+    if [[ $actual != "$gw $iface" ]]; then
+      # The kernel can bind the gateway to another interface while the tunnel flaps; restore would skip that route.
+      [[ ${actual% *} != "$gw" ]] || route_delete "$target" "$gw"
+      fail "新增路由失敗：$target 走 ${actual:-無}"; return 1
+    fi
+  done
+}
 apply_split() {
-  local gw=$1 iface=$2 targets target actual old_targets tmp direct direct_gw direct_iface
+  local gw=$1 iface=$2 targets learned target old_targets added tmp direct direct_gw direct_iface
   entries >/dev/null || return 1
   direct=$(exact_route 0.0.0.0/0)
   read -r direct_gw direct_iface <<< "$direct"
@@ -281,7 +354,8 @@ apply_split() {
     fail '缺少單一非 VPN 的原始 default 路由，拒絕分流'; return 1
   fi
   targets=$(build_targets) || return 1
-  targets=$(sort -u <<< "$targets")
+  learned=$(learned_targets | drop_conflicts "$gw" "$iface") || return 1
+  targets=$(printf '%s\n%s\n' "$targets" "$learned" | awk NF | sort -u)
   if [[ -f $STATE && $(state_get applied) == pending ]]; then restore_routes || return; fi
   # A default route entry defeats split mode. Use full mode explicitly instead.
   if grep -Eq '^(0\.0\.0\.0/0|0\.0\.0\.0/1|128\.0\.0\.0/1)$' <<< "$targets"; then
@@ -292,35 +366,24 @@ apply_split() {
   fi
   if [[ -f $STATE && $(state_get applied) == split ]]; then
     old_targets=$(state_get desired | sort -u)
-    if [[ $old_targets == "$targets" ]]; then
-      local intact=yes
-      while IFS= read -r target; do
-        [[ -z $target || $(exact_route "$target") == "$gw $iface" ]] || intact=no
-      done <<< "$old_targets"
-      if [[ $intact == yes && -z $(exact_route "${HALVES[0]}") && -z $(exact_route "${HALVES[1]}") ]]; then return 0; fi
+    # Pure additions (e.g. learned wildcard IPs) extend the applied split without a rebuild.
+    if [[ -z $(missing_from "$targets" "$old_targets") ]] && targets_intact "$gw" "$iface" "$old_targets"; then
+      added=$(missing_from "$old_targets" "$targets")
+      [[ -n $added ]] || return 0
+      check_targets "$gw" "$iface" "$added" || return 1
+      add_targets "$gw" "$iface" "$added" || { restore_routes; return 1; }
+      return 0
     fi
     restore_routes || return
   fi
-  # Never overwrite pre-existing routes, even ones that happen to use the VPN.
-  for target in $targets; do
-    route_conflicts "$target" "$gw" "$iface" || { fail "目標包含其他路由：$target"; return 1; }
-    actual=$(exact_route "$target")
-    [[ -z $actual || $actual == "$gw $iface" ]] || { fail "路由衝突：$target"; return 1; }
-  done
+  check_targets "$gw" "$iface" "$targets" || return 1
   for target in "${HALVES[@]}"; do
     [[ $(exact_route "$target") == "$gw $iface" ]] || { fail '需要同一 VPN 的兩條互補 /1 路由'; return 1; }
   done
   tmp=$STATE.new
   printf 'gw=%s\niface=%s\napplied=pending\n' "$gw" "$iface" > "$tmp" || return
   chmod 644 "$tmp" && mv "$tmp" "$STATE" || return
-  for target in $targets; do
-    journal desired "$target" || { restore_routes; return 1; }
-    [[ -z $(exact_route "$target") ]] || continue
-    journal owned "$target" || { restore_routes; return 1; }
-    if ! route_add "$target" "$gw" || [[ $(exact_route "$target") != "$gw $iface" ]]; then
-      fail "新增路由失敗：$target"; restore_routes; return 1
-    fi
-  done
+  add_targets "$gw" "$iface" "$targets" || { restore_routes; return 1; }
   for target in "${HALVES[@]}"; do
     journal removed "$target" || { restore_routes; return 1; }
     if ! route_delete "$target" "$gw" || [[ -n $(exact_route "$target") ]]; then
@@ -336,7 +399,10 @@ secure_run_dir() {
   [[ ! -L $RUN_DIR ]] || { fail '狀態資料夾不可為符號連結'; return 1; }
   if [[ ! -e $RUN_DIR ]]; then (umask 022; mkdir "$RUN_DIR") || return; fi
   [[ -d $RUN_DIR && $(stat -f %u "$RUN_DIR") == 0 && $(stat -f %Lp "$RUN_DIR") == 755 ]] || { fail '狀態資料夾必須為 root 擁有且權限 755'; return 1; }
-  [[ ! -L $STATE && ! -L $STATE.new && ! -L $STATE.restored && ! -L $STATE.applied ]] || return 1
+  local path
+  for path in "$STATE" "$STATE.new" "$STATE.restored" "$STATE.applied" "$LEARNED" "$WILDCARDS" "$RUN_DIR/wake" "$RUN_DIR/dns.ready"; do
+    [[ ! -L $path ]] || return 1
+  done
   [[ ! -e $STATE || $(stat -f %u "$STATE") == 0 ]] || return 1
 }
 secure_config() {
@@ -359,11 +425,60 @@ secure_config() {
     if [[ ! $permissions =~ ^[0-7]{3,4}$ ]] || (( (8#$permissions & 0022) != 0 )); then fail '清單與模式不可由其他使用者寫入'; return 1; fi
   done
 }
-daemon_cleanup() { restore_routes || return; rm -f "$RUN_DIR/lock/pid"; rmdir "$RUN_DIR/lock"; }
+DNS_PID=''
+flush_dns() { dscacheutil -flushcache 2>/dev/null; killall -HUP mDNSResponder 2>/dev/null || :; }
+resolver_owned() { [[ -f $1 && ! -L $1 && $(head -1 "$1") == "$RESOLVER_MARK" ]]; }
+start_dns() {
+  local i
+  if [[ -n $DNS_PID ]] && kill -0 "$DNS_PID" 2>/dev/null; then return 0; fi
+  [[ -f $DNS_BIN ]] || { fail "缺少 ${DNS_BIN}，萬用網域停用"; return 1; }
+  rm -f "$RUN_DIR/dns.ready"
+  /usr/bin/python3 -I "$DNS_BIN" "$RUN_DIR" "$DNS_PORT" &
+  DNS_PID=$!
+  for ((i = 0; i < 30; i++)); do
+    [[ $(cat "$RUN_DIR/dns.ready" 2>/dev/null) == "$DNS_PID" ]] && return 0
+    kill -0 "$DNS_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  stop_dns; fail '萬用網域 DNS 轉送器無法啟動（需要 /usr/bin/python3）'
+}
+stop_dns() {
+  [[ -n $DNS_PID ]] || return 0
+  kill "$DNS_PID" 2>/dev/null; wait "$DNS_PID" 2>/dev/null; DNS_PID=''
+}
+# Points each wildcard suffix at the forwarder. Only files carrying RESOLVER_MARK are ever touched.
+sync_resolvers() {
+  local suffixes=$1 suffix file content changed=no
+  content=$(printf '%s\nnameserver 127.0.0.1\nport %s' "$RESOLVER_MARK" "$DNS_PORT")
+  for file in "$RESOLVER_DIR"/*; do
+    if resolver_owned "$file" && ! grep -qxF "${file##*/}" <<< "$suffixes"; then rm -f "$file" && changed=yes; fi
+  done
+  for suffix in $suffixes; do
+    file=$RESOLVER_DIR/$suffix
+    if [[ -e $file || -L $file ]]; then
+      resolver_owned "$file" || { fail "已有其他 DNS 設定：${file}，略過 *.$suffix"; continue; }
+      [[ $(<"$file") != "$content" ]] || continue
+    fi
+    mkdir -p "$RESOLVER_DIR" && printf '%s\n' "$content" > "$file" && changed=yes
+  done
+  [[ $changed == no ]] || flush_dns
+}
+# Resolver files exist only while the forwarder is alive; otherwise those domains would stop resolving.
+sync_wildcards() {
+  local suffixes
+  suffixes=$(entries | wildcard_suffixes) || return
+  printf '%s\n' "$suffixes" > "$WILDCARDS" || return
+  if [[ -n $suffixes ]] && ! start_dns; then suffixes=''; fi
+  sync_resolvers "$suffixes"
+  [[ -n $suffixes ]] || stop_dns
+}
+daemon_cleanup() { sync_resolvers ''; stop_dns; restore_routes || return; rm -f "$RUN_DIR/lock/pid"; rmdir "$RUN_DIR/lock"; }
 cmd_daemon() {
   local detected gw iface pid current_mode
   ((EUID == 0)) || { fail 'daemon 需要 root'; return 1; }
   [[ $(uname) == Darwin ]] || return 1
+  # Resolver files left by a killed daemon point at a dead forwarder; drop them before any early return.
+  sync_resolvers ''
   secure_run_dir && secure_config || return
   if ! mkdir "$RUN_DIR/lock" 2>/dev/null; then
     [[ -f $RUN_DIR/lock/pid && ! -L $RUN_DIR/lock && ! -L $RUN_DIR/lock/pid ]] || return 1
@@ -376,8 +491,11 @@ cmd_daemon() {
   trap 'daemon_cleanup' EXIT
   # Recover an interrupted transaction before accepting a new plan.
   [[ ! -f $STATE || $(state_get applied) != pending ]] || restore_routes || return
+  # The DNS forwarder writes to this FIFO to wake the loop as soon as it learns a wildcard IP.
+  rm -f "$RUN_DIR/wake" && mkfifo -m 600 "$RUN_DIR/wake" && exec 7<>"$RUN_DIR/wake" || return
   while :; do
     secure_config || return
+    sync_wildcards || printf 'vpn-split: 萬用網域設定未套用\n' >&2
     if detected=$(tunnel); then
       read -r gw iface <<< "$detected"
       current_mode=$(mode) || return
@@ -387,14 +505,14 @@ cmd_daemon() {
       restore_routes || return
       rm -f "$STATE"
     fi
-    sleep 5
+    read -r -t 5 -n 1 _ <&7 || :
   done
 }
 cmd_routing_plan() {
   local detected
   if ! detected=$(tunnel); then fail '未偵測到支援的互補 /1 point-to-point utun VPN'; return 1; fi
   printf 'tunnel=%s\nmode=%s\n' "$detected" "$(mode)"
-  build_targets
+  build_targets && learned_targets
 }
 # A probe reports its actual remote IP and observed route, never a presumed direct path.
 probe() {
@@ -488,6 +606,10 @@ cmd_info() {
   printf 'connected=%s\niface=%s\nmode=%s\napplied_mode=%s\ndaemon=%s\n' "$(connected_state "$iface")" "$iface" "$(mode)" "$(state_get applied | awk 'NF{print; found=1} END{if(!found)print "none"}')" "$(daemon_running && printf running || printf stopped)"
   printf 'lan_if=%s\nlan_ip=%s\ncurrent_ip=%s\ncurrent_iface=%s\ncurrent_ms=%s\nvpn_ip=%s\n' "$lan" "$(ipconfig getifaddr "$lan" 2>/dev/null || :)" "$public" "$via" "$ms" "$vpn_ip"
   while IFS= read -r host; do
+    if valid_wildcard "$host"; then
+      printf 'domain=%s wildcard %s\n' "$host" "$(learned_ip_count "${host#\*}")"
+      continue
+    fi
     if valid_ip "$host" || valid_cidr "$host"; then ip=${host%/*}; else ip=$(resolve "$host" | /usr/bin/head -1); fi
     via=''; [[ -z $ip ]] || via=$(route_iface "$ip")
     local label=unknown
@@ -527,7 +649,7 @@ render_status() {
   printf '\n清單網站（網站 → 伺服器 IP）\n'
   while read -r name path ip; do ((${#name} > width)) && width=${#name}; done < <(awk -F= '$1=="domain"{print $2}' <<< "$info")
   while read -r name path ip; do
-    case $path in vpn) mark='✓ VPN  ';; direct) mark='✗ 直連 ';; *) mark='? 不明 ';; esac
+    case $path in vpn) mark='✓ VPN  ';; direct) mark='✗ 直連 ';; wildcard) mark='* 萬用 '; ip="已學到 $ip 個 IP";; *) mark='? 不明 ';; esac
     printf '  %s %-*s  %s\n' "$mark" "$width" "$name" "$ip"
   done < <(awk -F= '$1=="domain"{print $2}' <<< "$info")
   printf '\n區網 IP：%s（%s）\n' "$(get lan_ip)" "$(get lan_if)"
@@ -540,6 +662,7 @@ cmd_status() {
 check_host() {
   local host=$1 out ip code seconds via
   host=$(normalize "$host") || return
+  valid_wildcard "$host" && { fail "萬用網域無法直接測試，請改測其中一台主機：$host"; return 1; }
   if valid_ip "$host" || valid_cidr "$host"; then printf '%s interface=%s\n' "$host" "$(route_iface "${host%/*}")"; return; fi
   if ! out=$(curl -4 -sS --max-time 6 -o /dev/null -w '%{remote_ip} %{http_code} %{time_total}' "https://$host/" 2>/dev/null); then
     printf '%s HTTPS=failed\n' "$host"; return 1
@@ -552,7 +675,7 @@ check_host() {
 cmd_health() {
   local host failed=0
   entries >/dev/null || return
-  while IFS= read -r host; do check_host "$host" || failed=1; done < <(entries)
+  while IFS= read -r host; do valid_wildcard "$host" || check_host "$host" || failed=1; done < <(entries)
   return "$failed"
 }
 speedtest_iface() {
@@ -603,75 +726,8 @@ cmd_speedtest() {
   [[ $kind == direct ]] || speedtest_tunnel_route "$iface" || return 1
   speedtest_transfer "$kind" "$iface"
 }
-# bootout returns before launchd finishes teardown; bootstrapping the same label meanwhile fails with EIO.
-wait_service_unloaded() {
-  local i status
-  for ((i = 0; i < 50; i++)); do
-    if launchctl print system/local.vpn-split >/dev/null 2>&1; then
-      sleep 0.2
-    else
-      status=$?
-      ((status == 113)) && return 0
-      fail "無法確認 launchd 狀態（exit ${status}），保留既有安裝"; return 1
-    fi
-  done
-  fail 'launchd 尚未停止舊服務，請稍後重試'
-}
-stop_routing_service() {
-  local status
-  if launchctl print system/local.vpn-split >/dev/null 2>&1; then
-    sudo launchctl bootout system/local.vpn-split || return
-    wait_service_unloaded
-  else
-    status=$?
-    ((status == 113)) && return 0
-    fail "無法查詢 launchd 服務（exit ${status}），保留既有安裝"; return 1
-  fi
-}
-cmd_install_routing() {
-  local src stage uid conf
-  ((EUID != 0)) || { fail '請以一般使用者呼叫 install-routing，由 sudo 授權系統安裝'; return 1; }
-  [[ $(uname) == Darwin ]] || return 1
-  validate_config && entries >/dev/null || return
-  src=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
-  uid=$(id -u); conf=$CONF_DIR
-  [[ $conf == /* && $conf != *$'\n'* && $conf != *'<'* && $conf != *'&'* && $conf != *'>'* ]] || { fail '設定路徑含不支援字元'; return 1; }
-  VPN_SPLIT_UID="$uid" secure_config || return
-  stage=$(mktemp -d "${TMPDIR:-/tmp}/vpn-split-install.XXXXXX") || return
-  # No daemon has started yet. All root-executed source is copied, not linked to user files.
-  /bin/cat > "$stage/service.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>local.vpn-split</string>
-<key>ProgramArguments</key><array><string>$ROOT_BIN</string><string>daemon</string></array>
-<key>EnvironmentVariables</key><dict><key>VPN_SPLIT_CONF_DIR</key><string>$conf</string><key>VPN_SPLIT_UID</key><string>$uid</string><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
-<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
-<key>StandardErrorPath</key><string>/var/log/vpn-split.log</string>
-</dict></plist>
-EOF
-  plutil -lint "$stage/service.plist" >/dev/null || { rm -rf "$stage"; return 1; }
-  printf '即將安裝系統路由服務，VPN 支援時會調整 IPv4 路由。請先確保有獨立復原連線。\n'
-  if ! stop_routing_service; then rm -rf "$stage"; return 1; fi
-  sudo install -d -m 755 -o root -g wheel /Library/PrivilegedHelperTools &&
-    sudo install -S -m 755 -o root -g wheel "$src" "$ROOT_BIN" &&
-    sudo install -m 644 -o root -g wheel "$stage/service.plist" "$PLIST" &&
-    sudo launchctl bootstrap system "$PLIST"
-  local result=$?
-  rm -rf "$stage"
-  ((result == 0)) && printf '路由服務已安裝。UID %s，設定 %s。請執行 doctor 檢查實際套用狀態。\n' "$uid" "$conf"
-  return "$result"
-}
-cmd_uninstall_routing() {
-  ((EUID != 0)) || { fail '請以一般使用者執行 uninstall-routing'; return 1; }
-  if [[ -f $STATE && ! -x $ROOT_BIN ]]; then fail '缺少系統 helper，無法安全復原既有路由'; return 1; fi
-  stop_routing_service || return
-  # Explicit recovery handles stale journals left after a forced termination.
-  if [[ -x $ROOT_BIN ]]; then sudo "$ROOT_BIN" restore || return; fi
-  sudo rm -f "$PLIST" "$ROOT_BIN"
-}
 usage() {
-  printf '%s\n' 'vpn-split status | info | doctor' 'vpn-split add|remove <domain|URL|IPv4|CIDR> ... | list' 'vpn-split config [manual|scutil SERVICE|hooks START_PATH STOP_PATH]' 'vpn-split connect | disconnect | mode [split|full]' 'vpn-split check DOMAIN | health | speedtest [direct|vpn] | routing-plan' 'vpn-split install-routing | uninstall-routing' '一般使用者安裝／移除請執行 repo 的 install.command / uninstall.command。'
+  printf '%s\n' 'vpn-split status | info | doctor' 'vpn-split add|remove <domain|*.domain|URL|IPv4|CIDR> ... | list' 'vpn-split config [manual|scutil SERVICE|hooks START_PATH STOP_PATH]' 'vpn-split connect | disconnect | mode [split|full]' 'vpn-split check DOMAIN | health | speedtest [direct|vpn] | routing-plan' '路由服務安裝／移除請執行 repo 的 install.command --routing / uninstall.command --routing。'
 }
 main() {
   local value
@@ -686,8 +742,7 @@ main() {
     restore)
       ((EUID == 0)) && secure_run_dir || return 1
       if daemon_running; then fail '請先停止路由服務，再執行復原'; return 1; fi
-      restore_routes;;
-    install-routing) cmd_install_routing;; uninstall-routing) cmd_uninstall_routing;;
+      sync_resolvers ''; restore_routes;;
     doctor) validate_config && entries >/dev/null || return; printf 'provider=%s\nconnected=%s\n' "$(config_get kind)" "$(connected_state)"; printf 'daemon=%s\napplied_mode=%s\n' "$(daemon_running && printf running || printf stopped)" "$(state_get applied)"; cmd_routing_plan;;
     *) usage >&2; return 2;;
   esac
