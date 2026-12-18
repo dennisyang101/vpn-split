@@ -158,3 +158,66 @@ fn serves_udp_on_loopback() {
     let n = client.recv(&mut buf).unwrap();
     assert_eq!(wire::a_records(&buf[..n]), [Ipv4Addr::new(198, 51, 100, 7)]);
 }
+
+#[test]
+fn duplicate_query_waits_for_the_same_pending_route() {
+    let f = fx(&[[198, 51, 100, 1]], true);
+    let rx = f.rx;
+    let router = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok(learn) = rx.recv_timeout(Duration::from_millis(300)) {
+            held.push(learn.ack);
+        }
+        for ack in held {
+            ack.send(()).unwrap();
+        }
+    });
+    let fwd = std::sync::Arc::new(f.fwd);
+    let first = {
+        let fwd = fwd.clone();
+        std::thread::spawn(move || fwd.resolve(&query("a.corp.example")))
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    let start = Instant::now();
+    fwd.resolve(&query("a.corp.example")).unwrap();
+    assert!(
+        start.elapsed() >= Duration::from_millis(150),
+        "duplicate answered before the route was confirmed"
+    );
+    first.join().unwrap();
+    router.join().unwrap();
+    let start = Instant::now();
+    fwd.resolve(&query("a.corp.example")).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "confirmed IPs must not wait again"
+    );
+}
+
+#[test]
+fn persisted_pairs_wait_once_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("learned"), "a.corp.example 198.51.100.1\n").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let upstreams = Upstreams::new(
+        Box::new(|| Ok("resolver #1\n  nameserver[0] : 192.0.2.53\n".to_string())),
+        Box::new(Instant::now),
+    );
+    let fwd = Forwarder::new(
+        dir.path().join("learned"),
+        upstreams,
+        Box::new(|_, q| Ok(answer(q, &[[198, 51, 100, 1]]))),
+        tx,
+    );
+    fwd.set_suffixes(vec!["corp.example".into()]);
+    fwd.set_split_applied(true);
+    let router = std::thread::spawn(move || {
+        let learn = rx.recv_timeout(Duration::from_secs(1));
+        learn.map(|l| l.ack.send(()).unwrap()).is_ok()
+    });
+    fwd.resolve(&query("a.corp.example")).unwrap();
+    assert!(
+        router.join().unwrap(),
+        "persisted but unconfirmed IP must be re-confirmed with the router"
+    );
+}

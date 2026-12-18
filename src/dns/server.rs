@@ -25,6 +25,8 @@ pub struct Learn {
 pub struct Forwarder {
     learned_path: PathBuf,
     learned: Mutex<HashSet<(String, Ipv4Addr)>>,
+    /// IPs the router has acked since this process started; only these skip the wait in split mode.
+    confirmed: Mutex<HashSet<Ipv4Addr>>,
     suffixes: RwLock<Vec<String>>,
     split_applied: AtomicBool,
     upstreams: Upstreams,
@@ -52,6 +54,7 @@ impl Forwarder {
         Forwarder {
             learned_path,
             learned: Mutex::new(learned),
+            confirmed: Mutex::new(HashSet::new()),
             suffixes: RwLock::new(Vec::new()),
             split_applied: AtomicBool::new(false),
             upstreams,
@@ -86,8 +89,14 @@ impl Forwarder {
                 .filter(|ip| wire::routable(*ip))
                 .collect();
             let fresh = self.learn(&name, &ips);
-            if !fresh.is_empty() {
-                self.wait_for_routes(fresh);
+            if self.split_applied.load(Ordering::SeqCst) {
+                // Duplicates and pairs persisted before a restart wait too, until the router has seen them.
+                let unconfirmed = self.unconfirmed(&ips);
+                if !unconfirmed.is_empty() {
+                    self.wait_for_routes(unconfirmed);
+                }
+            } else if !fresh.is_empty() {
+                self.notify(fresh);
             }
         }
         Some(reply)
@@ -139,15 +148,28 @@ impl Forwarder {
     }
 
     /// Only fresh IPs wait: one the router can't route must not stall every later lookup.
-    fn wait_for_routes(&self, ips: Vec<Ipv4Addr>) {
+    fn unconfirmed(&self, ips: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+        let confirmed = self.confirmed.lock().unwrap_or_else(|e| e.into_inner());
+        ips.iter()
+            .copied()
+            .filter(|ip| !confirmed.contains(ip))
+            .collect()
+    }
+
+    fn notify(&self, ips: Vec<Ipv4Addr>) -> Option<mpsc::Receiver<()>> {
         let (ack, done) = mpsc::channel();
-        let sent = self
-            .to_router
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .send(Learn { ips, ack });
-        if sent.is_ok() && self.split_applied.load(Ordering::SeqCst) {
-            let _ = done.recv_timeout(self.route_wait);
+        let router = self.to_router.lock().unwrap_or_else(|e| e.into_inner());
+        router.send(Learn { ips, ack }).ok().map(|_| done)
+    }
+
+    /// An ack means the router tried (a conflicting IP is skipped, not retried), so it confirms the IPs.
+    fn wait_for_routes(&self, ips: Vec<Ipv4Addr>) {
+        let acked = self
+            .notify(ips.clone())
+            .is_some_and(|done| done.recv_timeout(self.route_wait).is_ok());
+        if acked {
+            let mut confirmed = self.confirmed.lock().unwrap_or_else(|e| e.into_inner());
+            confirmed.extend(ips);
         }
     }
 }
