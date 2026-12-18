@@ -96,6 +96,23 @@ class ForwarderTest(unittest.TestCase):
         self.patch("subprocess", mock.Mock(run=slow, TimeoutExpired=dns.subprocess.TimeoutExpired))
         self.assertEqual(dns.upstreams("a.stg.example", 53535), ["10.1.0.2"])
 
+    def test_unreachable_upstream_is_tried_last_after_a_failure(self):
+        reply = answer("a.stg.example", ["198.51.100.1"])
+        calls = []
+
+        def exchange(server, q):
+            calls.append(server)
+            if server == "10.1.0.2":
+                raise OSError("timeout")
+            return reply
+        self.patch("upstreams", lambda name, port: ["10.1.0.2", "8.8.8.8"])
+        self.patch("exchange", exchange)
+        self.patch("wait_for_routes", lambda run_dir, ips: None)
+        self.patch("_failed", {})
+        dns.resolve(self.run_dir, 53535, query("a.stg.example"))
+        dns.resolve(self.run_dir, 53535, query("b.stg.example"))
+        self.assertEqual(calls, ["10.1.0.2", "8.8.8.8", "8.8.8.8"])
+
     def test_route_lookup_failure_still_returns_answer(self):
         reply = answer("a.stg.example", ["198.51.100.1"])
         self.patch("upstreams", lambda name, port: ["192.0.2.53"])
