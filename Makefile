@@ -3,6 +3,7 @@ SHELLS := vpn-split vpn-split.1m.sh install.command uninstall.command lib/routin
 check: test lint
 
 test:
+	cargo test --quiet
 	/bin/bash tests/test.sh
 	python3 tests/test_integration.py
 	python3 tests/test_dns.py
