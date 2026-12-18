@@ -13,7 +13,7 @@ curl -fsSL https://github.com/dennisyang101/vpn-split/releases/latest/download/i
 curl -fsSL https://github.com/dennisyang101/vpn-split/releases/latest/download/install.sh | bash -s -- --routing
 ```
 
-安裝程式會下載 universal binary、核對 sha256，再執行 `vpn-split install`。指定版本：在 `bash` 前加 `VPN_SPLIT_VERSION=v0.1.0`。已安裝時可直接執行 `vpn-split install [--routing]` 重新安裝。
+安裝程式會下載 universal binary、核對 sha256，再執行 `vpn-split install`。指定版本：在 `bash` 前加 `VPN_SPLIT_VERSION=v0.3.0`。已安裝時可直接執行 `vpn-split install [--routing]` 重新安裝。
 
 從舊版（Bash 版）升級：直接執行上面的指令。`--routing` 會先停止舊服務、以新版復原既有路由狀態，並移除舊的 DNS helper。
 
