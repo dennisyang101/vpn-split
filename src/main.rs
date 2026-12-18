@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 mod config;
+mod daemon;
 mod dns;
 mod entry;
 mod install;
@@ -130,6 +131,8 @@ fn run(args: &[String]) -> CmdResult {
         "connect" => provider_action(&p, true)?,
         "disconnect" => provider_action(&p, false)?,
         "routing-plan" => cmd_routing_plan(&sys::RealSys, &p)?,
+        "daemon" => daemon::run(&sys::RealSys, p)?,
+        "restore" => daemon::restore(&sys::RealSys, &p)?,
         _ => {
             eprintln!("{USAGE}");
             return Err(Failure(String::new(), 2));
