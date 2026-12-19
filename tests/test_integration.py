@@ -1,10 +1,11 @@
 """Sandboxed CLI, menu, installer, and trust-boundary checks. No live network operations."""
+
 import os
-from pathlib import Path
 import shlex
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = Path(os.environ.get("VPN_SPLIT_CLI", ROOT / "target/debug/vpn-split")).resolve()
@@ -54,7 +55,7 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
         return [str(CLI), verb, *args]
 
     def run_cli(self, *args, ok=True):
-        result = subprocess.run([str(CLI), *args], env=self.env, capture_output=True, text=True, timeout=15)
+        result = subprocess.run([str(CLI), *args], env=self.env, capture_output=True, text=True, timeout=15, check=False)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
         else:
@@ -76,6 +77,20 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
         self.assertIn("connected=unknown\n", info)
         self.assertIn("current_ip=\n", info)
         self.assertIn("  目前路徑：取得失敗\n", self.run_cli("status").stdout)
+
+    def test_info_preserves_text_protocol_and_domain_order(self):
+        self.script("dscacheutil", '''case "$*" in
+*unresolved.example*) exit 1;;
+*) printf 'ip_address: 203.0.113.20\\n';;
+esac''')
+        self.run_cli("add", "example.org", "*.stg.example", "192.0.2.5", "unresolved.example")
+        self.assertEqual(self.run_cli("info").stdout, (
+            "routing_supported=no\nrouting_kind=unverified\nprovider=manual\nconnected=no\n"
+            "iface=\nmode=split\napplied_mode=none\ndaemon=stopped\n"
+            "lan_if=en0\nlan_ip=192.0.2.44\ncurrent_ip=\ncurrent_iface=\ncurrent_ms=\nvpn_ip=\n"
+            "domain=example.org direct 203.0.113.20\ndomain=*.stg.example wildcard 0\n"
+            "domain=192.0.2.5 direct 192.0.2.5\ndomain=unresolved.example unknown -\n"
+        ))
 
     def test_hooks_are_explicit_and_status_does_not_connect(self):
         start = self.script("start hook", 'printf "start\\n" >> "$CALL_LOG"')
@@ -110,7 +125,7 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
         self.run_cli("add", "example.org", "192.0.2.0/24")
         self.env["VPN_SPLIT_BIN"] = str(CLI)
         result = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=self.env,
-                                capture_output=True, text=True, timeout=15)
+                                capture_output=True, text=True, timeout=15, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("VPN：未連線", result.stdout)
         self.assertIn("目前出口 IP：取得失敗", result.stdout)
@@ -125,14 +140,14 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
         self.assertIn(attrs["param2"], ("example.org", "192.0.2.0/24"))
 
     def menu(self, targets="", **fields):
-        info = dict(connected="no", iface="", routing_kind="unverified", mode="split", applied_mode="none", daemon="stopped",
-                    provider="manual", lan_ip="192.0.2.44", current_ip="203.0.113.7", current_iface="en0")
+        info = {"connected": "no", "iface": "", "routing_kind": "unverified", "mode": "split", "applied_mode": "none", "daemon": "stopped",
+                "provider": "manual", "lan_ip": "192.0.2.44", "current_ip": "203.0.113.7", "current_iface": "en0"}
         info.update(fields)
         text = "".join(f"{k}={v}\n" for k, v in info.items()) + targets
         fake = self.script("menu cli", "printf '%s' " + shlex.quote(text))
         env = dict(self.env, VPN_SPLIT_BIN=str(fake))
         result = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=env,
-                                capture_output=True, text=True, timeout=15)
+                                capture_output=True, text=True, timeout=15, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
@@ -149,7 +164,7 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
         self.assertIn("（路徑未確認）", self.menu(current_iface="utun99"))
 
     def test_menu_modes_use_actual_applied_state(self):
-        base = dict(connected="yes", iface="utun7", routing_kind="managed", daemon="running", vpn_ip="198.51.100.99")
+        base = {"connected": "yes", "iface": "utun7", "routing_kind": "managed", "daemon": "running", "vpn_ip": "198.51.100.99"}
         for mode, label, next_mode in (("split", "僅清單目標走 VPN", "full"), ("full", "全部走 VPN", "split")):
             with self.subTest(mode=mode):
                 out = self.menu(**base, mode=mode, applied_mode=mode)
@@ -203,8 +218,8 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
 
     def test_menu_keeps_normal_and_disconnected_controls_enabled(self):
         for state in (
-            dict(connected="yes", iface="utun7", routing_kind="managed"),
-            dict(connected="no", iface="", routing_kind="unverified"),
+            {"connected": "yes", "iface": "utun7", "routing_kind": "managed"},
+            {"connected": "no", "iface": "", "routing_kind": "unverified"},
         ):
             with self.subTest(state=state):
                 out = self.menu(targets="domain=example.org direct 192.0.2.80\n", **state)
@@ -427,7 +442,7 @@ exit "$exitcode"''')
         self.assertNotIn("已套用（VPN", status)
         self.env["VPN_SPLIT_BIN"] = str(CLI)
         menu = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=self.env,
-                              capture_output=True, text=True, timeout=15)
+                              capture_output=True, text=True, timeout=15, check=False)
         self.assertEqual(menu.returncode, 0, menu.stderr)
         self.assertIn("VPN：已連線", menu.stdout)
         lines = menu.stdout.splitlines()
@@ -518,6 +533,109 @@ if [ "$3" = 192.0.2.80 ]; then printf 'interface: %s\\n' "$ECHO_IFACE"; else pri
         self.env["VPN_MODE"] = "mismatch"
         self.assertIn("未偵測到支援的互補", self.run_cli("routing-plan", ok=False).stderr)
 
+    def test_routing_plan_preserves_order_learned_targets_and_error_semantics(self):
+        self.run_cli("add", "example.org", "192.0.2.0/24", "*.corp.example")
+        self.run_cli("mode", "full")
+        run_dir = self.base / "run"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "learned").write_text(
+            "a.corp.example 198.51.100.1\n"
+            "other.example 198.51.100.2\n"
+            "b.corp.example 198.51.100.3\n"
+        )
+        self.env["VPN_MODE"] = "supported"
+        res = self.run_cli("routing-plan")
+        self.assertEqual(res.stderr, "")
+        self.assertEqual(
+            res.stdout,
+            "tunnel=10.8.0.1 utun7\n"
+            "mode=full\n"
+            "203.0.113.20/32\n"
+            "192.0.2.0/24\n"
+            "198.51.100.1/32\n"
+            "198.51.100.3/32\n",
+        )
+
+        self.env["VPN_MODE"] = "none"
+        res = self.run_cli("routing-plan", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stdout, "")
+        self.assertEqual(res.stderr, "vpn-split: 未偵測到支援的互補 /1 point-to-point utun VPN\n")
+
+        self.env["VPN_MODE"] = "supported"
+        self.script("dscacheutil", "exit 0")
+        res = self.run_cli("routing-plan", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stdout, "tunnel=10.8.0.1 utun7\nmode=full\n")
+        self.assertEqual(res.stderr, "vpn-split: 網域解析失敗：example.org，保留 VPN 原路由\n")
+
+        (self.conf / "hosts.txt").write_text("not valid host!\n")
+        res = self.run_cli("routing-plan", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stdout, "tunnel=10.8.0.1 utun7\nmode=full\n")
+        self.assertEqual(res.stderr, "vpn-split: 清單包含無效項目，請檢查 hosts.txt\n")
+
+    def test_doctor_reuses_routing_plan_and_preserves_output_and_errors(self):
+        self.run_cli("add", "example.org", "192.0.2.0/24", "*.corp.example")
+        run_dir = self.base / "run"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "state").write_text("gw=10.8.0.1\niface=utun7\napplied=split\n")
+        (run_dir / "learned").write_text("a.corp.example 198.51.100.1\n")
+
+        self.env["VPN_MODE"] = "supported"
+        res = self.run_cli("doctor")
+        self.assertEqual(res.stderr, "")
+        self.assertEqual(
+            res.stdout,
+            "provider=manual\n"
+            "connected=yes\n"
+            "daemon=stopped\n"
+            "applied_mode=split\n"
+            "tunnel=10.8.0.1 utun7\n"
+            "mode=split\n"
+            "203.0.113.20/32\n"
+            "192.0.2.0/24\n"
+            "198.51.100.1/32\n",
+        )
+
+        (run_dir / "state").unlink()
+        self.env["VPN_MODE"] = "none"
+        res = self.run_cli("doctor", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(
+            res.stdout,
+            "provider=manual\nconnected=no\ndaemon=stopped\napplied_mode=\n",
+        )
+        self.assertEqual(res.stderr, "vpn-split: 未偵測到支援的互補 /1 point-to-point utun VPN\n")
+
+        self.env["VPN_MODE"] = "supported"
+        self.script("dscacheutil", "exit 0")
+        res = self.run_cli("doctor", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(
+            res.stdout,
+            "provider=manual\n"
+            "connected=yes\n"
+            "daemon=stopped\n"
+            "applied_mode=\n"
+            "tunnel=10.8.0.1 utun7\n"
+            "mode=split\n",
+        )
+        self.assertEqual(res.stderr, "vpn-split: 網域解析失敗：example.org，保留 VPN 原路由\n")
+
+        (self.conf / "hosts.txt").write_text("not valid host!\n")
+        res = self.run_cli("doctor", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stdout, "")
+        self.assertEqual(res.stderr, "vpn-split: 清單包含無效項目，請檢查 hosts.txt\n")
+
+        (self.conf / "hosts.txt").write_text("192.0.2.0/24\n")
+        (self.conf / "provider.conf").write_text("kind=bogus\n")
+        res = self.run_cli("doctor", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stdout, "")
+        self.assertEqual(res.stderr, "vpn-split: Provider 必須為 manual、scutil 或 hooks\n")
+
     def test_launchd_queries_stay_quiet(self):
         self.run_cli("add", "example.org")
         self.script("launchctl", '[ "$1" = print ] || exit 0; echo SERVICE-DUMP; echo NOT-FOUND >&2; exit 113')
@@ -525,7 +643,7 @@ if [ "$3" = 192.0.2.80 ]; then printf 'interface: %s\\n' "$ECHO_IFACE"; else pri
         self.script("sudo", "exit 0")
         env = dict(self.env, VPN_SPLIT_BIN_DIR=str(self.base / "bin"))
         for verb in ("install", "uninstall"):
-            result = subprocess.run(self.installer(verb, "--routing"), env=env, capture_output=True, text=True, timeout=15)
+            result = subprocess.run(self.installer(verb, "--routing"), env=env, capture_output=True, text=True, timeout=15, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("SERVICE-DUMP", result.stdout + result.stderr)
             self.assertNotIn("NOT-FOUND", result.stdout + result.stderr)
@@ -536,13 +654,13 @@ if [ "$3" = 192.0.2.80 ]; then printf 'interface: %s\\n' "$ECHO_IFACE"; else pri
         self.script("plutil", "exit 0")
         self.script("sudo", 'printf "sudo %s\\n" "$*" >> "$CALL_LOG"')
         env = dict(self.env, VPN_SPLIT_BIN_DIR=str(self.base / "bin"))
-        result = subprocess.run(self.installer("install", "--routing"), env=env, capture_output=True, text=True, timeout=15)
+        result = subprocess.run(self.installer("install", "--routing"), env=env, capture_output=True, text=True, timeout=15, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = (self.base / "calls").read_text()
         self.assertIn("/Library/PrivilegedHelperTools/local.vpn-split-dns", calls)
         self.assertIn("sudo launchctl bootstrap system /Library/LaunchDaemons/local.vpn-split.plist", calls)
         (self.base / "calls").unlink()
-        result = subprocess.run(self.installer("uninstall", "--routing"), env=env, capture_output=True, text=True, timeout=15)
+        result = subprocess.run(self.installer("uninstall", "--routing"), env=env, capture_output=True, text=True, timeout=15, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("sudo rm -f /Library/LaunchDaemons/local.vpn-split.plist", (self.base / "calls").read_text())
 
@@ -577,12 +695,12 @@ if [ "$3" = 192.0.2.80 ]; then printf 'interface: %s\\n' "$ECHO_IFACE"; else pri
                            VPN_SPLIT_BIN_DIR=str(self.base / name / "bin"))
                 command = self.installer("install")
                 result = subprocess.run(command, env=env, capture_output=True,
-                                        text=True, timeout=15)
+                                        text=True, timeout=15, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 seeded = hosts.read_bytes()
                 self.assertEqual(seeded, expected if initial is None else initial)
                 result = subprocess.run(command, env=env, capture_output=True,
-                                        text=True, timeout=15)
+                                        text=True, timeout=15, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(hosts.read_bytes(), seeded)
         self.assertFalse((self.base / "calls").exists(),
@@ -594,7 +712,7 @@ if [ "$3" = 192.0.2.80 ]; then printf 'interface: %s\\n' "$ECHO_IFACE"; else pri
         before = (self.conf / "hosts.txt").read_bytes()
         for _ in range(2):
             result = subprocess.run(self.installer("install"), env=self.env,
-                                    capture_output=True, text=True, timeout=15)
+                                    capture_output=True, text=True, timeout=15, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.conf / "hosts.txt").read_bytes(), before)
         self.assertEqual((self.conf / "mode").read_text(), "full\n")
@@ -602,7 +720,7 @@ if [ "$3" = 192.0.2.80 ]; then printf 'interface: %s\\n' "$ECHO_IFACE"; else pri
         self.assertFalse((self.home / ".local/bin/vpn-split-dns").exists())
         self.assertTrue((self.plugin / "vpn-split.1m.sh").is_file())
         result = subprocess.run(self.installer("uninstall"), env=self.env,
-                                capture_output=True, text=True, timeout=15)
+                                capture_output=True, text=True, timeout=15, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.home / ".local/bin/vpn-split").exists())
         self.assertFalse((self.home / ".local/bin/vpn-split-dns").exists())

@@ -15,69 +15,126 @@ fn probe_parsing() {
 }
 #[test]
 fn exact_scutil_state() {
-    assert_eq!(scutil_state("Connected\nfoo"), "yes");
-    assert_eq!(scutil_state("Disconnected\n"), "no");
-    assert_eq!(scutil_state("Not Connected\n"), "unknown");
+    assert_eq!(scutil_state("Connected\nfoo"), Connection::Connected);
+    assert_eq!(scutil_state("Disconnected\n"), Connection::Disconnected);
+    assert_eq!(scutil_state("Not Connected\n"), Connection::Unknown);
 }
 #[test]
 fn status_states() {
-    let base="routing_kind=managed\nconnected=yes\niface=utun4\nmode=split\napplied_mode=split\ndaemon=running\n";
-    assert!(render_status(base).starts_with("分流：已套用（VPN utun4，背景服務運作中）\n"));
-    assert!(
-        render_status(&base.replace("applied_mode=split", "applied_mode=none"))
-            .contains("目前已套用 無")
-    );
-    assert!(render_status(&base.replace("managed", "external")).contains("路由由 VPN App 管理"));
-    assert!(render_status(base).contains("目前路徑：取得失敗"));
-    let out = render_status(&format!(
-        "{base}domain=*.stg.example wildcard 2\ndomain=a.io vpn 1.1.1.1\n"
-    ));
+    let mut info = status_info();
+    assert!(render_status(&info).starts_with("分流：已套用（VPN utun4，背景服務運作中）\n"));
+    info.applied_mode = "none".into();
+    assert!(render_status(&info).contains("目前已套用 無"));
+    info.applied_mode = "split".into();
+    info.routing_kind = RoutingKind::External;
+    assert!(render_status(&info).contains("路由由 VPN App 管理"));
+    info.current = Probe::default();
+    assert!(render_status(&info).contains("目前路徑：取得失敗"));
+    info.domains = vec![
+        Domain {
+            name: "*.stg.example".into(),
+            route: DomainRoute::Wildcard(2),
+        },
+        Domain {
+            name: "a.io".into(),
+            route: DomainRoute::Vpn("1.1.1.1".into()),
+        },
+    ];
+    let out = render_status(&info);
     assert!(out.contains("  * 萬用  *.stg.example  已學到 2 個 IP\n"));
     assert!(out.contains("  ✓ VPN   a.io           1.1.1.1\n"));
 }
 
-fn status_info(fields: &[(&str, &str)]) -> String {
-    let mut values = vec![
-        ("connected", "yes"),
-        ("iface", "utun4"),
-        ("routing_kind", "managed"),
-        ("mode", "split"),
-        ("applied_mode", "split"),
-        ("daemon", "running"),
-        ("lan_if", "en0"),
-        ("lan_ip", "192.0.2.44"),
-        ("current_ip", "203.0.113.7"),
-        ("current_iface", "en0"),
-        ("current_ms", "13"),
-        ("vpn_ip", "198.51.100.99"),
-    ];
-    for &(key, value) in fields {
-        values.iter_mut().find(|(k, _)| *k == key).unwrap().1 = value;
+fn status_info() -> Info {
+    Info {
+        routing_kind: RoutingKind::Managed,
+        provider: Provider::Manual,
+        connected: Connection::Connected,
+        iface: "utun4".into(),
+        mode: Mode::Split,
+        applied_mode: "split".into(),
+        daemon_running: true,
+        lan_if: "en0".into(),
+        lan_ip: "192.0.2.44".into(),
+        current: Probe {
+            public: "203.0.113.7".into(),
+            via: "en0".into(),
+            ms: "13".into(),
+        },
+        vpn_ip: "198.51.100.99".into(),
+        domains: vec![
+            Domain {
+                name: "dash.example.com".into(),
+                route: DomainRoute::Vpn("192.0.2.80".into()),
+            },
+            Domain {
+                name: "b.example.org".into(),
+                route: DomainRoute::Direct("203.0.113.20".into()),
+            },
+        ],
     }
-    let mut text: String = values.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-    text.push_str(
-        "domain=dash.example.com vpn 192.0.2.80\ndomain=b.example.org direct 203.0.113.20\n",
-    );
-    text
 }
 
 #[test]
 fn test_status_separates_exit_ips_from_site_server_ips() {
-    assert_eq!(render_status(&status_info(&[])), "分流：已套用（VPN utun4，背景服務運作中）\n\n出口 IP（對方看到的你）\n  直連：203.0.113.7（en0，延遲 13 ms）\n  VPN：198.51.100.99（utun4）\n\n清單網站（網站 → 伺服器 IP）\n  ✓ VPN   dash.example.com  192.0.2.80\n  ✗ 直連  b.example.org     203.0.113.20\n\n區網 IP：192.0.2.44（en0）\n");
+    assert_eq!(render_status(&status_info()), "分流：已套用（VPN utun4，背景服務運作中）\n\n出口 IP（對方看到的你）\n  直連：203.0.113.7（en0，延遲 13 ms）\n  VPN：198.51.100.99（utun4）\n\n清單網站（網站 → 伺服器 IP）\n  ✓ VPN   dash.example.com  192.0.2.80\n  ✗ 直連  b.example.org     203.0.113.20\n\n區網 IP：192.0.2.44（en0）\n");
+}
+
+#[test]
+fn info_preserves_field_order_and_each_domain_route() {
+    let mut info = status_info();
+    info.domains.extend([
+        Domain {
+            name: "*.stg.example".into(),
+            route: DomainRoute::Wildcard(0),
+        },
+        Domain {
+            name: "unresolved.example".into(),
+            route: DomainRoute::Unknown(String::new()),
+        },
+        Domain {
+            name: "other.example".into(),
+            route: DomainRoute::Unknown("192.0.2.55".into()),
+        },
+    ]);
+    assert_eq!(
+        render_info(&info),
+        concat!(
+            "routing_supported=yes\nrouting_kind=managed\nprovider=manual\nconnected=yes\n",
+            "iface=utun4\nmode=split\napplied_mode=split\ndaemon=running\n",
+            "lan_if=en0\nlan_ip=192.0.2.44\ncurrent_ip=203.0.113.7\n",
+            "current_iface=en0\ncurrent_ms=13\nvpn_ip=198.51.100.99\n",
+            "domain=dash.example.com vpn 192.0.2.80\ndomain=b.example.org direct 203.0.113.20\n",
+            "domain=*.stg.example wildcard 0\ndomain=unresolved.example unknown -\n",
+            "domain=other.example unknown 192.0.2.55\n",
+        )
+    );
+    let status = render_status(&info);
+    assert!(status.contains("已學到 0 個 IP"));
+    assert!(status.contains("? 不明  unresolved.example"));
+    assert!(status.contains("? 不明  other.example"));
+}
+
+#[test]
+fn unknown_applied_mode_remains_visible_but_is_not_reported_as_applied() {
+    let mut info = status_info();
+    info.applied_mode = "pending".into();
+    assert!(render_info(&info).contains("applied_mode=pending\n"));
+    let status = render_status(&info);
+    assert!(!status.contains("：已套用（"));
+    assert!(status.contains("模式：想要 分流，目前已套用 無\n"));
 }
 
 #[test]
 fn test_status_spells_out_unapplied_state_and_failed_probe() {
-    let out = render_status(&status_info(&[
-        ("connected", "no"),
-        ("iface", ""),
-        ("applied_mode", "none"),
-        ("daemon", "stopped"),
-        ("current_ip", ""),
-        ("current_iface", ""),
-        ("current_ms", ""),
-        ("vpn_ip", ""),
-    ]));
+    let mut info = status_info();
+    info.connected = Connection::Disconnected;
+    info.iface.clear();
+    info.applied_mode = "none".into();
+    info.daemon_running = false;
+    info.current = Probe::default();
+    info.vpn_ip.clear();
+    let out = render_status(&info);
     for line in [
         "VPN：未連線",
         "模式：想要 分流，目前已套用 無",
@@ -91,12 +148,12 @@ fn test_status_spells_out_unapplied_state_and_failed_probe() {
 
 #[test]
 fn test_status_labels_probe_through_tunnel_as_vpn() {
-    let out = render_status(&status_info(&[
-        ("mode", "full"),
-        ("applied_mode", "full"),
-        ("current_iface", "utun4"),
-        ("vpn_ip", "203.0.113.7"),
-    ]));
+    let mut info = status_info();
+    info.mode = Mode::Full;
+    info.applied_mode = "full".into();
+    info.current.via = "utun4".into();
+    info.vpn_ip = "203.0.113.7".into();
+    let out = render_status(&info);
     for text in [
         "全隧道：已套用",
         "  直連：未測得（測試流量走 VPN）\n",
@@ -104,14 +161,16 @@ fn test_status_labels_probe_through_tunnel_as_vpn() {
     ] {
         assert!(out.contains(text));
     }
-    assert!(render_status(&status_info(&[("vpn_ip", "")]))
-        .contains("  VPN：未測得（清單加入 api.ipify.org 即可顯示）\n"));
+    info.vpn_ip.clear();
+    assert!(render_status(&info).contains("  VPN：未測得（清單加入 api.ipify.org 即可顯示）\n"));
 }
 
 #[test]
 fn test_status_does_not_call_another_tunnel_direct() {
     for iface in ["utun99", "ipsec0", "unknown", ""] {
-        let out = render_status(&status_info(&[("current_iface", iface)]));
+        let mut info = status_info();
+        info.current.via = iface.into();
+        let out = render_status(&info);
         assert!(!out.contains("  直連：203.0.113.7"));
         assert!(out.contains("  目前路徑：203.0.113.7"));
     }
@@ -152,6 +211,31 @@ fn diag_fixture() -> (tempfile::TempDir, Paths, DiagSys) {
 }
 
 #[test]
+fn one_snapshot_preserves_info_and_status_after_configuration_changes() {
+    let (_dir, p, sys) = diag_fixture();
+    let snapshot = collect(&sys, &p).unwrap_or_else(|e| panic!("{}", e.0));
+    std::fs::write(&p.mode_file, "full\n").unwrap();
+    std::fs::write(&p.hosts, "192.0.2.9\n").unwrap();
+
+    assert_eq!(
+        render_info(&snapshot),
+        concat!(
+            "routing_supported=no\nrouting_kind=unverified\nprovider=manual\n",
+            "connected=no\niface=\nmode=split\napplied_mode=none\ndaemon=stopped\n",
+            "lan_if=\nlan_ip=\ncurrent_ip=\ncurrent_iface=\ncurrent_ms=\nvpn_ip=\n"
+        )
+    );
+    assert_eq!(
+        render_status(&snapshot),
+        concat!(
+            "VPN：未連線\n模式：想要 分流，目前已套用 無\n背景服務：未執行\n",
+            "\n出口 IP（對方看到的你）\n  目前路徑：取得失敗\n  VPN：未連線\n",
+            "\n清單網站（網站 → 伺服器 IP）\n\n區網 IP：（）\n"
+        )
+    );
+}
+
+#[test]
 fn test_vpn_probe_handles_large_list_without_sigpipe() {
     let (_dir, p, mut sys) = diag_fixture();
     std::fs::write(
@@ -163,9 +247,8 @@ fn test_vpn_probe_handles_large_list_without_sigpipe() {
         .set_table("0/1 10.8.0.1 UGSc utun7\n128.0/1 10.8.0.1 UGSc utun7\n");
     sys.routes.set_ifconfig("utun7: flags=8051<UP,POINTOPOINT,RUNNING>\n inet 10.8.0.2 --> 10.8.0.1 netmask 0xffffffff\n");
     sys.curl = Some("198.51.100.99\nVS_REMOTE 192.0.2.80\n");
-    assert!(info(&sys, &p)
-        .unwrap_or_else(|e| panic!("{}", e.0))
-        .contains("vpn_ip=198.51.100.99\n"));
+    let info = collect(&sys, &p).unwrap_or_else(|e| panic!("{}", e.0));
+    assert!(render_info(&info).contains("vpn_ip=198.51.100.99\n"));
 }
 
 #[test]
@@ -220,7 +303,6 @@ fn learned_ip_count_per_wildcard() {
     std::fs::create_dir_all(&p.run_dir).unwrap();
     std::fs::write(&p.hosts, "*.stg.example\n").unwrap();
     std::fs::write(&p.learned, "a.stg.example 198.51.100.1\nb.x.stg.example 198.51.100.2\nstg.example 198.51.100.3\nother.example 198.51.100.4\nevilstg.example 198.51.100.5\nc.stg.example bogus\n").unwrap();
-    assert!(info(&sys, &p)
-        .unwrap_or_else(|e| panic!("{}", e.0))
-        .contains("domain=*.stg.example wildcard 2\n"));
+    let info = collect(&sys, &p).unwrap_or_else(|e| panic!("{}", e.0));
+    assert!(render_info(&info).contains("domain=*.stg.example wildcard 2\n"));
 }

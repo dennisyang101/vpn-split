@@ -89,15 +89,33 @@ vpn-split add speed.cloudflare.com
 ```bash
 vpn-split uninstall           # 移除 CLI 與選單，保留設定
 vpn-split uninstall --routing # 先停用並復原路由，再移除工具
-make check                    # 開發驗證：Rust 工具鏈、Python 3、ShellCheck
+make check                    # 開發驗證：Rust、Python、shell 與 workflows
 make dist                     # 產生 dist/ 下的 universal binary、checksum 與 install.sh
 ```
 
-| 路徑 | 用途 |
+開發環境需先安裝 rustup、Python 3 與 Homebrew，再於 repo 根目錄執行：
+
+```bash
+rustup toolchain install --no-self-update # 讀取 rust-toolchain.toml（含 rustfmt/Clippy）
+brew install shellcheck actionlint
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements-dev.txt
+make check
+```
+
+Rust 固定 1.96.1，Ruff 固定 0.17.8；本機與 CI 共用 `make check`。ShellCheck、Actionlint 沿用 Homebrew 當下配方，版本仍浮動；CI 的 `macos-latest`、Python 3.13 修補版與 Actions 主版本標籤也未完全固定。`Cargo.toml` 的 `rust-version = "1.85"` 不變，不代表已測試 MSRV。
+
+若使用 rust-analyzer，另執行 `rustup component add rust-analyzer rust-src`。首次先連網執行 `CARGO_NET_OFFLINE=false rustup run 1.96.1 rust-analyzer diagnostics .`，準備標準庫分析依賴後，才能以 `CARGO_NET_OFFLINE=true` 重跑；這個不穩定 CLI 不列為 CI gate，也不等同 editor/LSP 驗證。
+
+### 測試入口
+
+| 命令 | 範圍 |
 |---|---|
-| `src/` | Rust 原始碼：CLI、root 路由 daemon 與內建 DNS 轉送器，同一個執行檔 |
-| `menu/vpn-split.1m.sh` | SwiftBar 選單，編譯時嵌入執行檔，由 `install` 寫出 |
-| `scripts/install.sh` | 一行安裝指令下載的腳本 |
-| `tests/test_integration.py` | CLI 黑箱測試，以 PATH mock 驗證，不改動開發機網路 |
+| `make check` | 本機與 CI 的完整入口，依序執行 `lint` 與 `test` |
+| `make lint` | Rustfmt、Clippy、shell 語法與 ShellCheck、Ruff、兩個 workflows 的 Actionlint |
+| `make test` | Rust 單元測試、建置 CLI，再執行 Python 黑箱測試 |
+
+### 發布
 
 發布：更新 `Cargo.toml` 的 `version`，推送 `vX.Y.Z` tag（預發布用 `vX.Y.Z-rc1`），GitHub Actions 會測試並把 `dist/` 上傳到 Releases。

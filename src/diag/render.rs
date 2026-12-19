@@ -1,4 +1,59 @@
+use super::{Connection, DomainRoute, Info, RoutingKind};
 use std::fmt::Write;
+
+pub fn render_info(info: &Info) -> String {
+    let mut out = format!(
+        concat!(
+            "routing_supported={}\nrouting_kind={}\nprovider={}\nconnected={}\n",
+            "iface={}\nmode={}\napplied_mode={}\ndaemon={}\nlan_if={}\nlan_ip={}\n",
+            "current_ip={}\ncurrent_iface={}\ncurrent_ms={}\nvpn_ip={}\n"
+        ),
+        if info.routing_kind == RoutingKind::Managed {
+            "yes"
+        } else {
+            "no"
+        },
+        info.routing_kind.as_str(),
+        info.provider.kind(),
+        info.connected.as_str(),
+        info.iface,
+        info.mode.as_str(),
+        if info.applied_mode.is_empty() {
+            "none"
+        } else {
+            &info.applied_mode
+        },
+        if info.daemon_running {
+            "running"
+        } else {
+            "stopped"
+        },
+        info.lan_if,
+        info.lan_ip,
+        info.current.public,
+        info.current.via,
+        info.current.ms,
+        info.vpn_ip,
+    );
+    for domain in &info.domains {
+        let (path, value) = match &domain.route {
+            DomainRoute::Vpn(ip) => ("vpn", ip.clone()),
+            DomainRoute::Direct(ip) => ("direct", ip.clone()),
+            DomainRoute::Unknown(ip) => (
+                "unknown",
+                if ip.is_empty() {
+                    "-".into()
+                } else {
+                    ip.clone()
+                },
+            ),
+            DomainRoute::Wildcard(count) => ("wildcard", count.to_string()),
+        };
+        writeln!(out, "domain={} {path} {value}", domain.name).unwrap();
+    }
+    out
+}
+
 fn mode(s: &str) -> &str {
     match s {
         "split" => "分流",
@@ -6,44 +61,39 @@ fn mode(s: &str) -> &str {
         _ => "無",
     }
 }
-pub fn render_status(info: &str) -> String {
-    let get = |key: &str| {
-        info.lines()
-            .find_map(|l| l.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
-            .unwrap_or("")
-    };
+pub fn render_status(info: &Info) -> String {
     let (iface, current, via, ms, vpn) = (
-        get("iface"),
-        get("current_ip"),
-        get("current_iface"),
-        get("current_ms"),
-        get("vpn_ip"),
+        info.iface.as_str(),
+        info.current.public.as_str(),
+        info.current.via.as_str(),
+        info.current.ms.as_str(),
+        info.vpn_ip.as_str(),
     );
     let mut out = String::new();
-    if get("routing_kind") == "managed"
-        && get("connected") == "yes"
-        && get("mode") == get("applied_mode")
-        && get("daemon") == "running"
+    if info.routing_kind == RoutingKind::Managed
+        && info.connected == Connection::Connected
+        && info.mode.as_str() == info.applied_mode
+        && info.daemon_running
     {
         writeln!(
             out,
             "{}：已套用（VPN {iface}，背景服務運作中）",
-            mode(get("mode"))
+            mode(info.mode.as_str())
         )
         .unwrap();
     } else {
-        match get("connected") {
-            "yes" => writeln!(out, "VPN：已連線（{iface}）"),
-            "no" => writeln!(out, "VPN：未連線"),
+        match info.connected {
+            Connection::Connected => writeln!(out, "VPN：已連線（{iface}）"),
+            Connection::Disconnected => writeln!(out, "VPN：未連線"),
             _ => writeln!(out, "VPN：狀態不明"),
         }
         .unwrap();
         writeln!(
             out,
             "模式：想要 {}，目前已套用 {}\n背景服務：{}",
-            mode(get("mode")),
-            mode(get("applied_mode")),
-            if get("daemon") == "running" {
+            mode(info.mode.as_str()),
+            mode(&info.applied_mode),
+            if info.daemon_running {
                 "運作中"
             } else {
                 "未執行"
@@ -51,7 +101,7 @@ pub fn render_status(info: &str) -> String {
         )
         .unwrap();
     }
-    if get("routing_kind") == "external" {
+    if info.routing_kind == RoutingKind::External {
         writeln!(out, "路由由 VPN App 管理；vpn-split 僅提供狀態與診斷").unwrap();
     }
     out.push_str("\n出口 IP（對方看到的你）\n");
@@ -79,26 +129,26 @@ pub fn render_status(info: &str) -> String {
         writeln!(out, "  VPN：{vpn}（{iface}）").unwrap();
     }
     out.push_str("\n清單網站（網站 → 伺服器 IP）\n");
-    let rows: Vec<Vec<_>> = info
-        .lines()
-        .filter_map(|l| l.strip_prefix("domain="))
-        .map(|s| s.split_whitespace().collect())
-        .collect();
-    let width = rows
+    let width = info
+        .domains
         .iter()
-        .filter_map(|r| r.first())
-        .map(|s| s.chars().count())
+        .map(|domain| domain.name.chars().count())
         .max()
         .unwrap_or(0);
-    for r in rows {
-        let name = r.first().copied().unwrap_or("");
-        let path = r.get(1).copied().unwrap_or("");
-        let ip = r.get(2).copied().unwrap_or("");
-        let (mark, ip) = match path {
-            "vpn" => ("✓ VPN  ", ip.to_string()),
-            "direct" => ("✗ 直連 ", ip.to_string()),
-            "wildcard" => ("* 萬用 ", format!("已學到 {ip} 個 IP")),
-            _ => ("? 不明 ", ip.to_string()),
+    for domain in &info.domains {
+        let name = &domain.name;
+        let (mark, ip) = match &domain.route {
+            DomainRoute::Vpn(ip) => ("✓ VPN  ", ip.clone()),
+            DomainRoute::Direct(ip) => ("✗ 直連 ", ip.clone()),
+            DomainRoute::Wildcard(count) => ("* 萬用 ", format!("已學到 {count} 個 IP")),
+            DomainRoute::Unknown(ip) => (
+                "? 不明 ",
+                if ip.is_empty() {
+                    "-".into()
+                } else {
+                    ip.clone()
+                },
+            ),
         };
         writeln!(
             out,
@@ -107,6 +157,6 @@ pub fn render_status(info: &str) -> String {
         )
         .unwrap();
     }
-    writeln!(out, "\n區網 IP：{}（{}）", get("lan_ip"), get("lan_if")).unwrap();
+    writeln!(out, "\n區網 IP：{}（{}）", info.lan_ip, info.lan_if).unwrap();
     out
 }

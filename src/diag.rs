@@ -1,16 +1,82 @@
 use crate::{
-    config::{self, Paths, Provider},
-    entry, journal, routes,
+    config::{self, Mode, Paths, Provider},
+    entry,
+    error::{CmdResult, Failure},
+    journal, routes,
     sys::Sys,
-    txn, CmdResult, Failure,
+    txn,
 };
-use std::fmt::Write;
 mod render;
 mod speedtest;
-pub use render::render_status;
+pub use render::{render_info, render_status};
 pub use speedtest::speedtest;
 const SPEED: &str = "speed.cloudflare.com";
 const ECHO: &str = "api.ipify.org";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoutingKind {
+    Managed,
+    External,
+    Unverified,
+}
+
+impl RoutingKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Managed => "managed",
+            Self::External => "external",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Connection {
+    Connected,
+    Disconnected,
+    Unknown,
+}
+
+impl Connection {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Connected => "yes",
+            Self::Disconnected => "no",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug)]
+enum DomainRoute {
+    Vpn(String),
+    Direct(String),
+    Unknown(String),
+    Wildcard(usize),
+}
+
+#[derive(Debug)]
+struct Domain {
+    name: String,
+    route: DomainRoute,
+}
+
+#[derive(Debug)]
+pub struct Info {
+    routing_kind: RoutingKind,
+    provider: Provider,
+    connected: Connection,
+    iface: String,
+    mode: Mode,
+    applied_mode: String,
+    daemon_running: bool,
+    lan_if: String,
+    lan_ip: String,
+    current: Probe,
+    vpn_ip: String,
+    domains: Vec<Domain>,
+}
+
 fn iface(sys: &dyn Sys, ip: &str) -> String {
     routes::route_iface(sys, ip).unwrap_or_default()
 }
@@ -73,9 +139,9 @@ fn probe(sys: &dyn Sys) -> Probe {
         None => Probe::default(),
     }
 }
-fn diagnostic_tunnel(sys: &dyn Sys, p: &Paths) -> Option<(&'static str, String)> {
+fn diagnostic_tunnel(sys: &dyn Sys, p: &Paths) -> Option<(RoutingKind, String)> {
     match routes::tunnel(sys, journal::journaled_hop(p)) {
-        Ok(h) => return Some(("managed", h.iface)),
+        Ok(h) => return Some((RoutingKind::Managed, h.iface)),
         Err(routes::TunnelError::Ambiguous) => return None,
         _ => {}
     }
@@ -110,26 +176,26 @@ fn diagnostic_tunnel(sys: &dyn Sys, p: &Paths) -> Option<(&'static str, String)>
     {
         return None;
     }
-    Some(("external", selected))
+    Some((RoutingKind::External, selected))
 }
-fn scutil_state(out: &str) -> &'static str {
+fn scutil_state(out: &str) -> Connection {
     match out.lines().next() {
-        Some("Connected") => "yes",
-        Some("Disconnected") => "no",
-        _ => "unknown",
+        Some("Connected") => Connection::Connected,
+        Some("Disconnected") => Connection::Disconnected,
+        _ => Connection::Unknown,
     }
 }
-fn connected(sys: &dyn Sys, provider: &Provider, iface: &str) -> &'static str {
+fn connected(sys: &dyn Sys, provider: &Provider, iface: &str) -> Connection {
     if !iface.is_empty() {
-        return "yes";
+        return Connection::Connected;
     }
     if let Provider::Scutil(service) = provider {
         return sys
             .output("scutil", &["--nc", "status", service])
             .map(|s| scutil_state(&s))
-            .unwrap_or("unknown");
+            .unwrap_or(Connection::Unknown);
     }
-    "no"
+    Connection::Disconnected
 }
 fn state(p: &Paths, key: &str) -> String {
     journal::read(&p.state)
@@ -156,10 +222,10 @@ fn daemon(sys: &dyn Sys, p: &Paths) -> &'static str {
         "stopped"
     }
 }
-pub fn info(sys: &dyn Sys, p: &Paths) -> Result<String, Failure> {
+pub fn collect(sys: &dyn Sys, p: &Paths) -> Result<Info, Failure> {
     let provider = config::provider(p)?;
     let entries = config::entries(p)?;
-    let (kind, tun) = diagnostic_tunnel(sys, p).unwrap_or(("unverified", String::new()));
+    let (kind, tun) = diagnostic_tunnel(sys, p).unwrap_or((RoutingKind::Unverified, String::new()));
     let probe = probe(sys);
     let mut vpn = String::new();
     if !tun.is_empty() && probe.via == tun {
@@ -189,7 +255,15 @@ pub fn info(sys: &dyn Sys, p: &Paths) -> Result<String, Failure> {
     }
     let lan = iface(sys, "default");
     let applied = state(p, "applied");
-    let mut out=format!("routing_supported={}\nrouting_kind={kind}\nprovider={}\nconnected={}\niface={tun}\nmode={}\napplied_mode={}\ndaemon={}\nlan_if={lan}\nlan_ip={}\ncurrent_ip={}\ncurrent_iface={}\ncurrent_ms={}\nvpn_ip={vpn}\n",if kind=="managed"{"yes"}else{"no"},provider.kind(),connected(sys,&provider,&tun),config::mode(p)?.as_str(),if applied.is_empty(){"none"}else{&applied},daemon(sys,p),sys.output("ipconfig",&["getifaddr",&lan]).unwrap_or_default().trim_end_matches('\n'),probe.public,probe.via,probe.ms);
+    let connected = connected(sys, &provider, &tun);
+    let mode = config::mode(p)?;
+    let daemon_running = daemon(sys, p) == "running";
+    let lan_ip = sys
+        .output("ipconfig", &["getifaddr", &lan])
+        .unwrap_or_default()
+        .trim_end_matches('\n')
+        .to_owned();
+    let mut domains = Vec::with_capacity(entries.len());
     for host in &entries {
         if entry::valid_wildcard(host) {
             let ips: std::collections::HashSet<_> = journal::learned_pairs(p, &entries)
@@ -197,7 +271,10 @@ pub fn info(sys: &dyn Sys, p: &Paths) -> Result<String, Failure> {
                 .filter(|(n, _)| n.ends_with(&host[1..]))
                 .map(|(_, ip)| ip)
                 .collect();
-            writeln!(out, "domain={host} wildcard {}", ips.len()).unwrap();
+            domains.push(Domain {
+                name: host.clone(),
+                route: DomainRoute::Wildcard(ips.len()),
+            });
             continue;
         }
         let ip = if entry::is_route_target(host) {
@@ -210,21 +287,50 @@ pub fn info(sys: &dyn Sys, p: &Paths) -> Result<String, Failure> {
         } else {
             iface(sys, &ip)
         };
-        let label = if !tun.is_empty() && via == tun {
-            "vpn"
+        let route = if !tun.is_empty() && via == tun {
+            DomainRoute::Vpn(ip)
         } else if !via.is_empty() && !via.starts_with("utun") {
-            "direct"
+            DomainRoute::Direct(ip)
         } else {
-            "unknown"
+            DomainRoute::Unknown(ip)
         };
-        writeln!(
-            out,
-            "domain={host} {label} {}",
-            if ip.is_empty() { "-" } else { &ip }
-        )
-        .unwrap();
+        domains.push(Domain {
+            name: host.clone(),
+            route,
+        });
     }
-    Ok(out)
+    Ok(Info {
+        routing_kind: kind,
+        provider,
+        connected,
+        iface: tun,
+        mode,
+        applied_mode: applied,
+        daemon_running,
+        lan_if: lan,
+        lan_ip,
+        current: probe,
+        vpn_ip: vpn,
+        domains,
+    })
+}
+pub fn routing_plan(sys: &dyn Sys, p: &Paths) -> CmdResult {
+    let hop = routes::tunnel(sys, journal::journaled_hop(p))
+        .map_err(|_| "未偵測到支援的互補 /1 point-to-point utun VPN")?;
+    println!(
+        "tunnel={} {}\nmode={}",
+        hop.gw,
+        hop.iface,
+        config::mode(p)?.as_str()
+    );
+    let entries = config::entries(p)?;
+    for target in txn::build_targets(sys, &entries)? {
+        println!("{target}");
+    }
+    for target in journal::learned_targets(p, &entries) {
+        println!("{target}");
+    }
+    Ok(())
 }
 pub fn doctor(sys: &dyn Sys, p: &Paths) -> CmdResult {
     let provider = config::provider(p)?;
@@ -235,11 +341,11 @@ pub fn doctor(sys: &dyn Sys, p: &Paths) -> CmdResult {
     println!(
         "provider={}\nconnected={}\ndaemon={}\napplied_mode={}",
         provider.kind(),
-        connected(sys, &provider, &tun),
+        connected(sys, &provider, &tun).as_str(),
         daemon(sys, p),
         state(p, "applied")
     );
-    crate::cmd_routing_plan(sys, p)
+    routing_plan(sys, p)
 }
 pub fn check(sys: &dyn Sys, host: &str) -> CmdResult {
     let host = entry::normalize(host)?;

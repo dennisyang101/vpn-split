@@ -16,6 +16,8 @@ lint:
 	cargo clippy --locked --all-targets --quiet -- -D warnings
 	@set -e; for f in $(SHELLS); do /bin/bash -n "$$f"; done
 	shellcheck -x $(SHELLS)
+	ruff check .
+	actionlint .github/workflows/check.yml .github/workflows/release.yml
 
 # Universal binary + checksum + installer, as uploaded to GitHub Releases.
 dist:
