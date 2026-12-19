@@ -1,0 +1,2 @@
+# Development lint tooling only; not application dependencies.
+ruff==0.17.8

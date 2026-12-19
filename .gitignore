@@ -10,6 +10,8 @@ mode
 state
 artifacts/
 __pycache__/
+.venv/
+.ruff_cache/
 *.pyc
 /target
 dist/
