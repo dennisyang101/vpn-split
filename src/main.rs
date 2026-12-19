@@ -102,8 +102,11 @@ fn run(args: &[String]) -> CmdResult {
         "mode" => cmd_mode(&p, rest)?,
         "connect" => provider_action(&p, true)?,
         "disconnect" => provider_action(&p, false)?,
-        "info" => print!("{}", diag::info(&sys::RealSys, &p)?),
-        "status" => print!("{}", diag::render_status(&diag::info(&sys::RealSys, &p)?)),
+        "info" => print!("{}", diag::render_info(&diag::collect(&sys::RealSys, &p)?)),
+        "status" => print!(
+            "{}",
+            diag::render_status(&diag::collect(&sys::RealSys, &p)?)
+        ),
         "doctor" => diag::doctor(&sys::RealSys, &p)?,
         "check" => {
             if rest.len() != 1 {

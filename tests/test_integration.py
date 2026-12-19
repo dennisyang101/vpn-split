@@ -78,6 +78,20 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
         self.assertIn("current_ip=\n", info)
         self.assertIn("  目前路徑：取得失敗\n", self.run_cli("status").stdout)
 
+    def test_info_preserves_text_protocol_and_domain_order(self):
+        self.script("dscacheutil", '''case "$*" in
+*unresolved.example*) exit 1;;
+*) printf 'ip_address: 203.0.113.20\\n';;
+esac''')
+        self.run_cli("add", "example.org", "*.stg.example", "192.0.2.5", "unresolved.example")
+        self.assertEqual(self.run_cli("info").stdout, (
+            "routing_supported=no\nrouting_kind=unverified\nprovider=manual\nconnected=no\n"
+            "iface=\nmode=split\napplied_mode=none\ndaemon=stopped\n"
+            "lan_if=en0\nlan_ip=192.0.2.44\ncurrent_ip=\ncurrent_iface=\ncurrent_ms=\nvpn_ip=\n"
+            "domain=example.org direct 203.0.113.20\ndomain=*.stg.example wildcard 0\n"
+            "domain=192.0.2.5 direct 192.0.2.5\ndomain=unresolved.example unknown -\n"
+        ))
+
     def test_hooks_are_explicit_and_status_does_not_connect(self):
         start = self.script("start hook", 'printf "start\\n" >> "$CALL_LOG"')
         stop = self.script("stop hook", 'printf "stop\\n" >> "$CALL_LOG"')
