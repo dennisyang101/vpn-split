@@ -1,8 +1,8 @@
 //! User installation and explicit privileged routing installation.
 use crate::{
     config::{self, Paths},
+    error::CmdResult,
     sys::Sys,
-    CmdResult,
 };
 use std::os::unix::fs::DirBuilderExt;
 use std::{

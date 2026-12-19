@@ -4,6 +4,7 @@ mod daemon;
 mod diag;
 mod dns;
 mod entry;
+mod error;
 mod install;
 mod journal;
 mod routes;
@@ -11,6 +12,7 @@ mod sys;
 mod txn;
 
 use config::{EditAction, Mode, Paths, Provider};
+use error::{CmdResult, Failure};
 use std::process::{Command, ExitCode};
 
 const USAGE: &str = "vpn-split status | info | doctor
@@ -19,23 +21,6 @@ vpn-split config [manual|scutil SERVICE|hooks START_PATH STOP_PATH]
 vpn-split connect | disconnect | mode [split|full]
 vpn-split check DOMAIN | health | speedtest [direct|vpn] | routing-plan
 vpn-split install [--routing] | uninstall [--routing]";
-
-/// A failed command: message for stderr (may be empty) and exit status.
-pub struct Failure(pub String, pub u8);
-
-impl From<String> for Failure {
-    fn from(msg: String) -> Self {
-        Failure(msg, 1)
-    }
-}
-
-impl From<&str> for Failure {
-    fn from(msg: &str) -> Self {
-        Failure(msg.into(), 1)
-    }
-}
-
-type CmdResult = Result<(), Failure>;
 
 fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions.
@@ -90,21 +75,6 @@ fn provider_action(p: &Paths, start: bool) -> CmdResult {
     }
 }
 
-pub fn cmd_routing_plan(sys: &dyn sys::Sys, p: &Paths) -> CmdResult {
-    let hop = routes::tunnel(sys, journal::journaled_hop(p))
-        .map_err(|_| "未偵測到支援的互補 /1 point-to-point utun VPN")?;
-    println!(
-        "tunnel={} {}\nmode={}",
-        hop.gw,
-        hop.iface,
-        config::mode(p)?.as_str()
-    );
-    let entries = config::entries(p)?;
-    print_lines(&txn::build_targets(sys, &entries)?);
-    print_lines(&journal::learned_targets(p, &entries));
-    Ok(())
-}
-
 fn run(args: &[String]) -> CmdResult {
     let p = Paths::from_env(euid());
     let cmd = args.first().map(String::as_str).unwrap_or("help");
@@ -143,7 +113,7 @@ fn run(args: &[String]) -> CmdResult {
         }
         "health" => diag::health(&sys::RealSys, &p)?,
         "speedtest" => diag::speedtest(&sys::RealSys, &p, rest)?,
-        "routing-plan" => cmd_routing_plan(&sys::RealSys, &p)?,
+        "routing-plan" => diag::routing_plan(&sys::RealSys, &p)?,
         "daemon" => daemon::run(&sys::RealSys, p)?,
         "restore" => daemon::restore(&sys::RealSys, &p)?,
         _ => {

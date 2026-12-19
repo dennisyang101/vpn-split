@@ -1,8 +1,10 @@
 use crate::{
     config::{self, Paths, Provider},
-    entry, journal, routes,
+    entry,
+    error::{CmdResult, Failure},
+    journal, routes,
     sys::Sys,
-    txn, CmdResult, Failure,
+    txn,
 };
 use std::fmt::Write;
 mod render;
@@ -226,6 +228,24 @@ pub fn info(sys: &dyn Sys, p: &Paths) -> Result<String, Failure> {
     }
     Ok(out)
 }
+pub fn routing_plan(sys: &dyn Sys, p: &Paths) -> CmdResult {
+    let hop = routes::tunnel(sys, journal::journaled_hop(p))
+        .map_err(|_| "未偵測到支援的互補 /1 point-to-point utun VPN")?;
+    println!(
+        "tunnel={} {}\nmode={}",
+        hop.gw,
+        hop.iface,
+        config::mode(p)?.as_str()
+    );
+    let entries = config::entries(p)?;
+    for target in txn::build_targets(sys, &entries)? {
+        println!("{target}");
+    }
+    for target in journal::learned_targets(p, &entries) {
+        println!("{target}");
+    }
+    Ok(())
+}
 pub fn doctor(sys: &dyn Sys, p: &Paths) -> CmdResult {
     let provider = config::provider(p)?;
     config::entries(p)?;
@@ -239,7 +259,7 @@ pub fn doctor(sys: &dyn Sys, p: &Paths) -> CmdResult {
         daemon(sys, p),
         state(p, "applied")
     );
-    crate::cmd_routing_plan(sys, p)
+    routing_plan(sys, p)
 }
 pub fn check(sys: &dyn Sys, host: &str) -> CmdResult {
     let host = entry::normalize(host)?;

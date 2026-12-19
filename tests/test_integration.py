@@ -518,6 +518,109 @@ if [ "$3" = 192.0.2.80 ]; then printf 'interface: %s\\n' "$ECHO_IFACE"; else pri
         self.env["VPN_MODE"] = "mismatch"
         self.assertIn("未偵測到支援的互補", self.run_cli("routing-plan", ok=False).stderr)
 
+    def test_routing_plan_preserves_order_learned_targets_and_error_semantics(self):
+        self.run_cli("add", "example.org", "192.0.2.0/24", "*.corp.example")
+        self.run_cli("mode", "full")
+        run_dir = self.base / "run"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "learned").write_text(
+            "a.corp.example 198.51.100.1\n"
+            "other.example 198.51.100.2\n"
+            "b.corp.example 198.51.100.3\n"
+        )
+        self.env["VPN_MODE"] = "supported"
+        res = self.run_cli("routing-plan")
+        self.assertEqual(res.stderr, "")
+        self.assertEqual(
+            res.stdout,
+            "tunnel=10.8.0.1 utun7\n"
+            "mode=full\n"
+            "203.0.113.20/32\n"
+            "192.0.2.0/24\n"
+            "198.51.100.1/32\n"
+            "198.51.100.3/32\n",
+        )
+
+        self.env["VPN_MODE"] = "none"
+        res = self.run_cli("routing-plan", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stdout, "")
+        self.assertEqual(res.stderr, "vpn-split: 未偵測到支援的互補 /1 point-to-point utun VPN\n")
+
+        self.env["VPN_MODE"] = "supported"
+        self.script("dscacheutil", "exit 0")
+        res = self.run_cli("routing-plan", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stdout, "tunnel=10.8.0.1 utun7\nmode=full\n")
+        self.assertEqual(res.stderr, "vpn-split: 網域解析失敗：example.org，保留 VPN 原路由\n")
+
+        (self.conf / "hosts.txt").write_text("not valid host!\n")
+        res = self.run_cli("routing-plan", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stdout, "tunnel=10.8.0.1 utun7\nmode=full\n")
+        self.assertEqual(res.stderr, "vpn-split: 清單包含無效項目，請檢查 hosts.txt\n")
+
+    def test_doctor_reuses_routing_plan_and_preserves_output_and_errors(self):
+        self.run_cli("add", "example.org", "192.0.2.0/24", "*.corp.example")
+        run_dir = self.base / "run"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "state").write_text("gw=10.8.0.1\niface=utun7\napplied=split\n")
+        (run_dir / "learned").write_text("a.corp.example 198.51.100.1\n")
+
+        self.env["VPN_MODE"] = "supported"
+        res = self.run_cli("doctor")
+        self.assertEqual(res.stderr, "")
+        self.assertEqual(
+            res.stdout,
+            "provider=manual\n"
+            "connected=yes\n"
+            "daemon=stopped\n"
+            "applied_mode=split\n"
+            "tunnel=10.8.0.1 utun7\n"
+            "mode=split\n"
+            "203.0.113.20/32\n"
+            "192.0.2.0/24\n"
+            "198.51.100.1/32\n",
+        )
+
+        (run_dir / "state").unlink()
+        self.env["VPN_MODE"] = "none"
+        res = self.run_cli("doctor", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(
+            res.stdout,
+            "provider=manual\nconnected=no\ndaemon=stopped\napplied_mode=\n",
+        )
+        self.assertEqual(res.stderr, "vpn-split: 未偵測到支援的互補 /1 point-to-point utun VPN\n")
+
+        self.env["VPN_MODE"] = "supported"
+        self.script("dscacheutil", "exit 0")
+        res = self.run_cli("doctor", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(
+            res.stdout,
+            "provider=manual\n"
+            "connected=yes\n"
+            "daemon=stopped\n"
+            "applied_mode=\n"
+            "tunnel=10.8.0.1 utun7\n"
+            "mode=split\n",
+        )
+        self.assertEqual(res.stderr, "vpn-split: 網域解析失敗：example.org，保留 VPN 原路由\n")
+
+        (self.conf / "hosts.txt").write_text("not valid host!\n")
+        res = self.run_cli("doctor", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stdout, "")
+        self.assertEqual(res.stderr, "vpn-split: 清單包含無效項目，請檢查 hosts.txt\n")
+
+        (self.conf / "hosts.txt").write_text("192.0.2.0/24\n")
+        (self.conf / "provider.conf").write_text("kind=bogus\n")
+        res = self.run_cli("doctor", ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stdout, "")
+        self.assertEqual(res.stderr, "vpn-split: Provider 必須為 manual、scutil 或 hooks\n")
+
     def test_launchd_queries_stay_quiet(self):
         self.run_cli("add", "example.org")
         self.script("launchctl", '[ "$1" = print ] || exit 0; echo SERVICE-DUMP; echo NOT-FOUND >&2; exit 113')
