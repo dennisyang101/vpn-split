@@ -25,7 +25,7 @@ if [[ ${1:-} == add ]]; then
   exit 0
 fi
 case ${1:-} in
-  status|health|speedtest|doctor|connect|disconnect|mode|remove)
+  status|health|speedtest|doctor|connect|disconnect|mode|remove|import|export)
     exec "$BIN" ui "$@";;
 esac
 feedback=$("$BIN" ui render 2>/dev/null) || feedback='無法讀取上次結果，請重新檢查 | disabled=true'
@@ -127,6 +127,12 @@ else
   printf '新增網域或 IP… | bash=%s param1=add terminal=false refresh=true\n' "$(quote "$SELF")"
   printf '編輯清單 | bash=/usr/bin/open param1=-t param2=%s terminal=false\n' "$(quote "$CONF_DIR/hosts.txt")"
 fi
+if [[ $routing_kind == external ]]; then
+  printf '匯入清單…（清單唯讀） | disabled=true\n'
+else
+  action '匯入清單…' import
+fi
+action '匯出清單…' export
 printf '%s\n' '---' '診斷'
 action '--查看連線與分流狀態' status
 action '--測試清單目標的 HTTPS 連線' health

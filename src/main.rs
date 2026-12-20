@@ -9,6 +9,8 @@ mod install;
 mod journal;
 mod routes;
 mod sys;
+mod transfer;
+mod transfer_ui;
 mod txn;
 mod ui;
 

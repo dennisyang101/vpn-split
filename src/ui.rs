@@ -368,7 +368,9 @@ fn run_inner(p: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error
         return Ok(());
     }
     let valid = match action {
-        "status" | "doctor" | "health" | "connect" | "disconnect" => rest.is_empty(),
+        "status" | "doctor" | "health" | "connect" | "disconnect" | "import" | "export" => {
+            rest.is_empty()
+        }
         "speedtest" => rest.len() == 1 && matches!(rest[0].as_str(), "direct" | "vpn"),
         "mode" => rest.len() == 1 && matches!(rest[0].as_str(), "split" | "full"),
         "add" | "remove" => rest.len() == 1,
@@ -384,6 +386,32 @@ fn run_inner(p: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     let guard = private_file(&dir.join("lock"))?;
     if !lock(&guard) {
+        return Ok(());
+    }
+    if matches!(action, "import" | "export") {
+        refresh();
+        let outcome = crate::transfer_ui::run(p, action);
+        let message = match outcome {
+            Ok(Some(message)) => message,
+            Ok(None) => {
+                drop(guard);
+                refresh();
+                return Ok(());
+            }
+            Err(error) => format!(
+                "{}\n{error}",
+                if action == "import" {
+                    "未能匯入清單"
+                } else {
+                    "未能匯出清單"
+                }
+            ),
+        };
+        save(&dir, "output", &message)?;
+        save(&dir, "result", &format!("{}\ndone\n{message}\n", now()))?;
+        drop(guard);
+        refresh();
+        present_result(&message);
         return Ok(());
     }
     save(&dir, "result", &format!("{}\nrunning\n", now()))?;

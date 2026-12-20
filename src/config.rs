@@ -4,7 +4,8 @@ use crate::entry::normalize;
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const ROOT_RUN_DIR: &str = "/var/run/vpn-split";
@@ -160,7 +161,12 @@ pub fn set_mode(p: &Paths, mode: Mode) -> Result<(), String> {
 }
 
 /// Writes via a temp file in the same directory, then renames over `dest`.
-fn write_atomic(dir: &Path, dest: &Path, content: &str, perm: u32) -> Result<(), String> {
+pub(crate) fn write_atomic(
+    dir: &Path,
+    dest: &Path,
+    content: &str,
+    perm: u32,
+) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("無法建立 {}：{e}", dir.display()))?;
     let mut tmp = tempfile_in(dir)?;
     let result = (|| {
@@ -192,6 +198,27 @@ fn tempfile_in(dir: &Path) -> Result<(PathBuf, File), String> {
 }
 
 /// `add`/`remove`: every item is validated before the file changes. Returns the lines to print.
+pub(crate) fn hosts_lock(p: &Paths) -> Result<File, String> {
+    fs::create_dir_all(&p.conf_dir).map_err(|_| "無法開啟清單資料夾，請檢查權限")?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p.conf_dir.join(".hosts.lock"))
+        .map_err(|_| "無法鎖定清單，請檢查資料夾權限")?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("清單鎖定檔必須是一般檔案".into());
+    }
+    // SAFETY: the descriptor remains valid for the returned File's lifetime.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err("清單正在由其他操作更新，請稍後重試".into());
+    }
+    Ok(file)
+}
+
 pub fn edit(p: &Paths, action: EditAction, raw: &[String]) -> Result<Vec<String>, String> {
     let verb = if action == EditAction::Add {
         "add"
@@ -205,6 +232,7 @@ pub fn edit(p: &Paths, action: EditAction, raw: &[String]) -> Result<Vec<String>
         .iter()
         .map(|r| normalize(r))
         .collect::<Result<Vec<_>, _>>()?;
+    let _guard = hosts_lock(p)?;
     let mut printed = Vec::new();
     for val in values {
         let text = read_trusted(p, &p.hosts, "清單擁有者不符")?.unwrap_or_default();

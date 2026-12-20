@@ -64,6 +64,86 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
             self.assertNotEqual(result.returncode, 0)
         return result
 
+    def transfer_dialog(self, content="new.example\n", reply="confirm"):
+        source = self.base / "transfer with 'quotes.txt"
+        source.write_text(content)
+        self.env.update(TRANSFER_PATH=str(source), TRANSFER_REPLY=reply)
+        self.env.pop("SWIFTBAR", None)
+        self.script("osascript", '''case "$*" in
+ *'choose file'*)
+  [ "$TRANSFER_REPLY" != cancel-file ] || { printf 'cancelled-transfer\\n'; exit 0; }
+  printf 'selected-transfer:%s\\n' "$TRANSFER_PATH";;
+ *'confirmed-transfer'*)
+  [ "$TRANSFER_REPLY" != cancel-confirm ] || { printf 'cancelled-transfer\\n'; exit 0; }
+  [ "$TRANSFER_REPLY" != empty-confirm ] || exit 0
+  [ "$TRANSFER_REPLY" != changed ] || printf 'concurrent.example\\n' > "$VPN_SPLIT_CONF_DIR/hosts.txt"
+  printf 'confirmed-transfer\\n';;
+ *) exit 1;;
+esac''')
+        return source
+
+    def test_ui_import_previews_and_merges_without_terminal_output(self):
+        (self.conf / "hosts.txt").write_text("# retained\nexisting.example\n")
+        self.transfer_dialog("HTTPS://EXISTING.EXAMPLE/path\nnew.example\nnew.example\n")
+        res = self.run_cli("ui", "import")
+        self.assertEqual((res.stdout, res.stderr), ("", ""))
+        self.assertEqual((self.conf / "hosts.txt").read_text(), "# retained\nexisting.example\nnew.example\n")
+        rendered = self.run_cli("ui", "render").stdout
+        self.assertIn("新增 1", rendered)
+        self.assertIn("重複 2", rendered)
+        self.assertNotIn("已套用", rendered)
+
+    def test_ui_import_cancel_at_either_dialog_preserves_data_and_result(self):
+        self.run_cli("ui", "add", "existing.example")
+        before = (self.conf / "hosts.txt").read_bytes()
+        result = (self.conf / ".ui/result").read_bytes()
+        for reply in ("cancel-file", "cancel-confirm"):
+            with self.subTest(reply=reply):
+                self.transfer_dialog(reply=reply)
+                self.run_cli("ui", "import")
+                self.assertEqual((self.conf / "hosts.txt").read_bytes(), before)
+                self.assertEqual((self.conf / ".ui/result").read_bytes(), result)
+
+    def test_ui_import_invalid_stale_or_empty_confirmation_never_writes(self):
+        for content, reply, reason in (("new.example\nbad!\n", "confirm", "第 2 行"),
+                                        ("new.example\n", "changed", "清單已變更"),
+                                        ("new.example\n", "empty-confirm", "確認")):
+            with self.subTest(reply=reply):
+                (self.conf / "hosts.txt").write_text("existing.example\n")
+                self.transfer_dialog(content, reply)
+                self.run_cli("ui", "import")
+                self.assertNotIn("new.example", (self.conf / "hosts.txt").read_text())
+                self.assertIn(reason, self.run_cli("ui", "render").stdout)
+
+    def test_ui_export_overwrite_requires_explicit_confirmation(self):
+        self.run_cli("add", "example.org", "*.example.com", "192.0.2.0/24")
+        dest = self.transfer_dialog("existing backup", "cancel-confirm")
+        self.run_cli("ui", "export")
+        self.assertEqual(dest.read_text(), "existing backup")
+        self.env["TRANSFER_REPLY"] = "confirm"
+        self.run_cli("ui", "export")
+        self.assertEqual(dest.read_text(), "example.org\n*.example.com\n192.0.2.0/24\n")
+        self.assertIn("匯出 3", self.run_cli("ui", "render").stdout)
+
+    def test_ui_import_external_mode_is_readonly_even_when_called_directly(self):
+        self.observed_warp_fixtures()
+        self.transfer_dialog()
+        self.run_cli("ui", "import")
+        self.assertFalse((self.conf / "hosts.txt").exists())
+        self.assertIn("唯讀", self.run_cli("ui", "render").stdout)
+
+    def test_menu_transfer_actions_obey_readonly_policy(self):
+        normal = self.menu()
+        for label, action in (("匯入清單…", "import"), ("匯出清單…", "export")):
+            line = next(s for s in normal.splitlines() if s.startswith(label))
+            self.assertIn(f'param1="{action}"', line)
+            self.assertIn("terminal=false", line)
+        external = self.menu(routing_kind="external")
+        line = next(s for s in external.splitlines() if s.startswith("匯入清單"))
+        self.assertIn("disabled=true", line)
+        self.assertNotIn("bash=", line)
+        self.assertIn('param1="export"', external)
+
     def test_daemon_refuses_non_root_caller(self):
         self.run_cli("daemon", ok=False)
         self.assertFalse((self.base / "calls").exists())
