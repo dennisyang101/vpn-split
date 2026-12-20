@@ -21,19 +21,27 @@ done
 if [[ ${1:-} == add ]]; then
   input=$(/usr/bin/osascript -e 'text returned of (display dialog "分流模式下走 VPN 的網域（可用 *.example.com）、網址、IPv4 或網段：" default answer "" with title "vpn-split")' 2>/dev/null) || exit 0
   [[ -n $input ]] || exit 0
-  message=$("$BIN" add "$input" 2>&1)
-  /usr/bin/osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "vpn-split"' -e 'end run' "$message" >/dev/null 2>&1 || :
+  "$BIN" ui add "$input" >/dev/null 2>&1
   exit 0
 fi
+case ${1:-} in
+  status|health|speedtest|doctor|connect|disconnect|mode|remove|import|export)
+    exec "$BIN" ui "$@";;
+esac
+feedback=$("$BIN" ui render 2>/dev/null) || feedback='無法讀取上次結果，請重新檢查 | disabled=true'
+show_feedback() {
+  if [[ -n $feedback ]]; then printf '%s\n' '---' '最近操作' "$feedback"; fi
+}
 if ! info=$("$BIN" info 2>/dev/null); then
-  printf 'VPN ? | sfimage=exclamationmark.triangle\n---\n無法讀取狀態，請執行 doctor 檢查設定\n'
-  printf '檢查設定 | bash=%s param1=doctor terminal=true\n' "$(quote "$BIN")"
+  printf 'VPN ? | sfimage=exclamationmark.triangle\n---\n無法讀取狀態，請檢查設定\n'
+  printf '檢查設定 | bash=%s param1=doctor terminal=false refresh=true\n' "$(quote "$SELF")"
+  show_feedback
   exit 0
 fi
 get() { awk -F= -v k="$1" '$1==k {sub(/^[^=]*=/, ""); print; exit}' <<< "$info"; }
 action() {
   local title=$1 command=$2
-  printf '%s | bash=%s param1=%s terminal=true refresh=true\n' "$title" "$(quote "$BIN")" "$(quote "$command")"
+  printf '%s | bash=%s param1=%s terminal=false refresh=true\n' "$title" "$(quote "$SELF")" "$(quote "$command")"
 }
 connected=$(get connected); desired=$(get mode); applied=$(get applied_mode)
 provider=$(get provider); iface=$(get iface); daemon=$(get daemon)
@@ -48,6 +56,8 @@ case $connected in
   *) printf 'VPN ? | sfimage=questionmark.circle\n';;
 esac
 printf '%s\n' '---'
+show_feedback
+if [[ -n $feedback ]]; then printf '%s\n' '---'; fi
 case $connected in
   yes) printf 'VPN：已連線\n';;
   no) printf 'VPN：未連線\n';;
@@ -92,7 +102,7 @@ if [[ $routing_kind == external ]]; then
   printf '路由由 VPN App 管理，無法切換路由模式 | disabled=true\n'
 else
   if [[ $desired == full ]]; then next='split'; else next='full'; fi
-  printf '設定為%s | bash=%s param1=mode param2=%s terminal=false refresh=true\n' "$(mode_name "$next")" "$(quote "$BIN")" "$next"
+  printf '設定為%s | bash=%s param1=mode param2=%s terminal=false refresh=true\n' "$(mode_name "$next")" "$(quote "$SELF")" "$next"
 fi
 printf '%s\n' '---' '走 VPN 的網域與 IP'
 if [[ $routing_kind == external ]]; then printf '清單目前唯讀（路由由 VPN App 管理） | disabled=true\n'; fi
@@ -108,7 +118,7 @@ while IFS= read -r line; do
   if [[ $path == wildcard ]]; then printf -- '--已學到 %s 個 IP | disabled=true\n' "$ip"
   else printf -- '--伺服器 IP：%s | disabled=true\n' "$ip"; fi
   if [[ $routing_kind == external ]]; then printf '%s\n' '--無法移除（VPN App 管理路由） | disabled=true'
-  else printf -- '--從清單移除 | bash=%s param1=remove param2=%s terminal=false refresh=true\n' "$(quote "$BIN")" "$(quote "$name")"; fi
+  else printf -- '--從清單移除 | bash=%s param1=remove param2=%s terminal=false refresh=true\n' "$(quote "$SELF")" "$(quote "$name")"; fi
 done <<< "$info"
 [[ $targets == 1 ]] || printf '尚未新增網域或 IP | disabled=true\n'
 if [[ $routing_kind == external ]]; then
@@ -117,15 +127,23 @@ else
   printf '新增網域或 IP… | bash=%s param1=add terminal=false refresh=true\n' "$(quote "$SELF")"
   printf '編輯清單 | bash=/usr/bin/open param1=-t param2=%s terminal=false\n' "$(quote "$CONF_DIR/hosts.txt")"
 fi
+if [[ $routing_kind == external ]]; then
+  printf '匯入清單…（清單唯讀） | disabled=true\n'
+else
+  action '匯入清單…' import
+fi
+action '匯出清單…' export
 printf '%s\n' '---' '診斷'
 action '--查看連線與分流狀態' status
 action '--測試清單目標的 HTTPS 連線' health
 if [[ $routing_kind == external ]]; then printf '%s\n' '--直連測速（10 MB，外部 VPN 管理模式停用） | disabled=true'
-else printf -- '--直連測速（10 MB） | bash=%s param1=speedtest param2=direct terminal=true refresh=true\n' "$(quote "$BIN")"; fi
+else printf -- '--直連測速（10 MB） | bash=%s param1=speedtest param2=direct terminal=false refresh=true\n' "$(quote "$SELF")"; fi
 if [[ $connected == yes && $iface =~ ^utun[0-9]+$ ]]; then
-  printf -- '--VPN 測速（10 MB） | bash=%s param1=speedtest param2=vpn terminal=true refresh=true\n' "$(quote "$BIN")"
+  printf -- '--VPN 測速（10 MB） | bash=%s param1=speedtest param2=vpn terminal=false refresh=true\n' "$(quote "$SELF")"
 else
   printf '%s\n' '--VPN 測速（10 MB） | disabled=true'
 fi
 action '--檢查設定與路由' doctor
+printf '%s\n' '---' '進階資訊'
+printf -- '--查看上次操作的技術輸出… | bash=%s param1=ui param2=details terminal=false\n' "$(quote "$BIN")"
 printf '重新整理 | refresh=true\n'

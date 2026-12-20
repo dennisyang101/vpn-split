@@ -222,6 +222,10 @@ fn daemon(sys: &dyn Sys, p: &Paths) -> &'static str {
         "stopped"
     }
 }
+pub fn list_is_read_only(sys: &dyn Sys, p: &Paths) -> bool {
+    matches!(diagnostic_tunnel(sys, p), Some((RoutingKind::External, _)))
+}
+
 pub fn collect(sys: &dyn Sys, p: &Paths) -> Result<Info, Failure> {
     let provider = config::provider(p)?;
     let entries = config::entries(p)?;

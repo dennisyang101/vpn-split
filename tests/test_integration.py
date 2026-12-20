@@ -1,9 +1,11 @@
 """Sandboxed CLI, menu, installer, and trust-boundary checks. No live network operations."""
 
+import fcntl
 import os
 import shlex
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -61,6 +63,86 @@ if [ "$VPN_MODE" = mismatch ]; then printf '128.0/1 10.9.0.1 UGSc utun8\n'; else
         else:
             self.assertNotEqual(result.returncode, 0)
         return result
+
+    def transfer_dialog(self, content="new.example\n", reply="confirm"):
+        source = self.base / "transfer with 'quotes.txt"
+        source.write_text(content)
+        self.env.update(TRANSFER_PATH=str(source), TRANSFER_REPLY=reply)
+        self.env.pop("SWIFTBAR", None)
+        self.script("osascript", '''case "$*" in
+ *'choose file'*)
+  [ "$TRANSFER_REPLY" != cancel-file ] || { printf 'cancelled-transfer\\n'; exit 0; }
+  printf 'selected-transfer:%s\\n' "$TRANSFER_PATH";;
+ *'confirmed-transfer'*)
+  [ "$TRANSFER_REPLY" != cancel-confirm ] || { printf 'cancelled-transfer\\n'; exit 0; }
+  [ "$TRANSFER_REPLY" != empty-confirm ] || exit 0
+  [ "$TRANSFER_REPLY" != changed ] || printf 'concurrent.example\\n' > "$VPN_SPLIT_CONF_DIR/hosts.txt"
+  printf 'confirmed-transfer\\n';;
+ *) exit 1;;
+esac''')
+        return source
+
+    def test_ui_import_previews_and_merges_without_terminal_output(self):
+        (self.conf / "hosts.txt").write_text("# retained\nexisting.example\n")
+        self.transfer_dialog("HTTPS://EXISTING.EXAMPLE/path\nnew.example\nnew.example\n")
+        res = self.run_cli("ui", "import")
+        self.assertEqual((res.stdout, res.stderr), ("", ""))
+        self.assertEqual((self.conf / "hosts.txt").read_text(), "# retained\nexisting.example\nnew.example\n")
+        rendered = self.run_cli("ui", "render").stdout
+        self.assertIn("新增 1", rendered)
+        self.assertIn("重複 2", rendered)
+        self.assertNotIn("已套用", rendered)
+
+    def test_ui_import_cancel_at_either_dialog_preserves_data_and_result(self):
+        self.run_cli("ui", "add", "existing.example")
+        before = (self.conf / "hosts.txt").read_bytes()
+        result = (self.conf / ".ui/result").read_bytes()
+        for reply in ("cancel-file", "cancel-confirm"):
+            with self.subTest(reply=reply):
+                self.transfer_dialog(reply=reply)
+                self.run_cli("ui", "import")
+                self.assertEqual((self.conf / "hosts.txt").read_bytes(), before)
+                self.assertEqual((self.conf / ".ui/result").read_bytes(), result)
+
+    def test_ui_import_invalid_stale_or_empty_confirmation_never_writes(self):
+        for content, reply, reason in (("new.example\nbad!\n", "confirm", "第 2 行"),
+                                        ("new.example\n", "changed", "清單已變更"),
+                                        ("new.example\n", "empty-confirm", "確認")):
+            with self.subTest(reply=reply):
+                (self.conf / "hosts.txt").write_text("existing.example\n")
+                self.transfer_dialog(content, reply)
+                self.run_cli("ui", "import")
+                self.assertNotIn("new.example", (self.conf / "hosts.txt").read_text())
+                self.assertIn(reason, self.run_cli("ui", "render").stdout)
+
+    def test_ui_export_overwrite_requires_explicit_confirmation(self):
+        self.run_cli("add", "example.org", "*.example.com", "192.0.2.0/24")
+        dest = self.transfer_dialog("existing backup", "cancel-confirm")
+        self.run_cli("ui", "export")
+        self.assertEqual(dest.read_text(), "existing backup")
+        self.env["TRANSFER_REPLY"] = "confirm"
+        self.run_cli("ui", "export")
+        self.assertEqual(dest.read_text(), "example.org\n*.example.com\n192.0.2.0/24\n")
+        self.assertIn("匯出 3", self.run_cli("ui", "render").stdout)
+
+    def test_ui_import_external_mode_is_readonly_even_when_called_directly(self):
+        self.observed_warp_fixtures()
+        self.transfer_dialog()
+        self.run_cli("ui", "import")
+        self.assertFalse((self.conf / "hosts.txt").exists())
+        self.assertIn("唯讀", self.run_cli("ui", "render").stdout)
+
+    def test_menu_transfer_actions_obey_readonly_policy(self):
+        normal = self.menu()
+        for label, action in (("匯入清單…", "import"), ("匯出清單…", "export")):
+            line = next(s for s in normal.splitlines() if s.startswith(label))
+            self.assertIn(f'param1="{action}"', line)
+            self.assertIn("terminal=false", line)
+        external = self.menu(routing_kind="external")
+        line = next(s for s in external.splitlines() if s.startswith("匯入清單"))
+        self.assertIn("disabled=true", line)
+        self.assertNotIn("bash=", line)
+        self.assertIn('param1="export"', external)
 
     def test_daemon_refuses_non_root_caller(self):
         self.run_cli("daemon", ok=False)
@@ -136,7 +218,7 @@ esac''')
         self.assertEqual(attrs["param2"], str(self.conf / "hosts.txt"))
         remove = next(line for line in result.stdout.splitlines() if "param1=remove" in line)
         attrs = dict(token.split("=", 1) for token in shlex.split(remove.split("|", 1)[1]))
-        self.assertEqual(attrs["bash"], str(CLI))
+        self.assertEqual(attrs["bash"], str(ROOT / "menu/vpn-split.1m.sh"))
         self.assertIn(attrs["param2"], ("example.org", "192.0.2.0/24"))
 
     def menu(self, targets="", **fields):
@@ -189,7 +271,7 @@ esac''')
                     line = next(line for line in out.splitlines() if f'param1="{command}"' in line)
                     attrs = dict(token.split("=", 1) for token in shlex.split(line.split("|", 1)[1]))
                     self.assertEqual(attrs["param1"], command)
-                    self.assertEqual(attrs["terminal"], "true")
+                    self.assertEqual(attrs["terminal"], "false")
 
     def test_menu_diagnostics_are_submenu_actions(self):
         out = self.menu(targets="domain=example.org direct 192.0.2.80\n")
@@ -205,8 +287,8 @@ esac''')
             self.assertEqual(attrs["param1"], command)
             if mode:
                 self.assertEqual(attrs["param2"], mode)
-            self.assertEqual(attrs["terminal"], "true")
-        self.assertEqual(lines[index + 6], "重新整理 | refresh=true")
+            self.assertEqual(attrs["terminal"], "false")
+        self.assertIn("重新整理 | refresh=true", lines[index + 6:])
         self.assertIn("走 VPN 的網域與 IP", out)
         self.assertIn("✗ example.org\n--目前直連", out)
         self.assertNotIn("尚未新增網域或 IP", out)
@@ -247,6 +329,203 @@ esac''')
         out = self.menu(connected="yes", iface="utun12", routing_kind="", routing_supported="no")
         self.assertIn("請一併更新 CLI 與選單", out)
         self.assertNotIn("bash=", out)
+
+    def test_ui_add_result_is_persistent_and_has_no_cli_output(self):
+        self.run_cli("ui", "add", "https://example.org/path")
+        self.assertEqual(self.run_cli("list").stdout, "example.org\n")
+        out = self.run_cli("ui", "render").stdout
+        self.assertIn("已新增", out)
+        self.assertIn("前", out)
+        self.assertNotIn("add:", out)
+        self.assertNotIn("https://", out)
+        self.assertEqual(out, self.run_cli("ui", "render").stdout)
+
+    def test_ui_invalid_input_is_friendly_and_does_not_corrupt_list(self):
+        self.run_cli("add", "example.org")
+        self.run_cli("ui", "add", "not a valid domain")
+        out = self.run_cli("ui", "render").stdout
+        self.assertIn("未能新增", out)
+        self.assertIn("請", out)
+        self.assertNotIn("vpn-split:", out)
+        self.assertEqual(self.run_cli("list").stdout, "example.org\n")
+
+    def test_ui_status_does_not_claim_disconnected_vpn_is_healthy(self):
+        self.run_cli("ui", "status")
+        out = self.run_cli("ui", "render").stdout
+        self.assertIn("VPN 未連線", out)
+        self.assertNotIn("connected=", out)
+        self.assertNotIn("utun", out)
+
+    def test_ui_speedtest_shows_average_without_interface_details(self):
+        self.speed_fixtures()
+        self.run_cli("ui", "speedtest", "direct")
+        out = self.run_cli("ui", "render").stdout
+        self.assertIn("40.0 Mbps", out)
+        self.assertIn("直連", out)
+        self.assertNotIn("en0", out)
+        self.assertNotIn("bytes", out)
+
+    def test_ui_health_empty_list_is_not_a_successful_website_test(self):
+        self.run_cli("ui", "health")
+        out = self.run_cli("ui", "render").stdout
+        self.assertIn("沒有可測試", out)
+
+    def test_ui_mode_reports_saved_not_applied(self):
+        self.run_cli("ui", "mode", "full")
+        self.assertEqual(self.run_cli("mode").stdout, "full\n")
+        out = self.run_cli("ui", "render").stdout
+        self.assertIn("等待", out)
+        self.assertNotIn("已套用", out)
+
+    def test_ui_unknown_action_cannot_execute_other_cli_commands(self):
+        self.run_cli("ui", "install", "--routing", ok=False)
+        self.assertFalse((self.base / "calls").exists())
+
+    def test_ui_health_does_not_show_raw_protocol_or_menu_injection(self):
+        self.run_cli("add", "example.org")
+        self.script("curl", "printf '203.0.113.20 503 0.2'")
+        self.run_cli("ui", "health")
+        out = self.run_cli("ui", "render").stdout
+        self.assertIn("example.org", out)
+        self.assertIn("異常", out)
+        self.assertNotIn("HTTPS=", out)
+        self.assertNotIn("interface=", out)
+
+    def test_menu_all_normal_actions_avoid_terminal(self):
+        out = self.menu(connected="yes", iface="utun7", provider="scutil")
+        self.assertNotIn("terminal=true", out)
+
+    def test_ui_failed_health_keeps_per_site_results(self):
+        self.run_cli("add", "example.org")
+        self.run_cli("ui", "health")
+        out = self.run_cli("ui", "render").stdout
+        self.assertIn("example.org", out)
+        self.assertIn("失敗", out)
+
+    def test_ui_busy_action_does_not_modify_list_or_previous_result(self):
+        self.run_cli("ui", "add", "example.org")
+        result = self.conf / ".ui/result"
+        before = result.read_bytes()
+        with (self.conf / ".ui/lock").open("r+") as lockfile:
+            fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIn("進行中", self.run_cli("ui", "render").stdout)
+            self.run_cli("ui", "add", "second.example")
+            self.assertEqual(result.read_bytes(), before)
+        self.assertEqual(self.run_cli("list").stdout, "example.org\n")
+
+    def test_ui_stale_and_interrupted_results_are_not_current_success(self):
+        self.run_cli("ui", "add", "example.org")
+        result = self.conf / ".ui/result"
+        result.write_text(f"{int(time.time()) - 600}\ndone\n上次成功\n")
+        self.assertIn("非即時", self.run_cli("ui", "render").stdout)
+        result.write_text("1\nrunning\n")
+        self.assertIn("中斷", self.run_cli("ui", "render").stdout)
+        self.run_cli("ui", "add", "second.example")
+        self.assertIn("second.example", self.run_cli("list").stdout)
+
+    def test_ui_technical_text_cannot_inject_menu_attributes(self):
+        self.run_cli("ui", "add", "example.org")
+        (self.conf / ".ui/result").write_text("1\ndone\nsite | bash=/bad terminal=true\n")
+        out = self.run_cli("ui", "render").stdout
+        line = next(row for row in out.splitlines() if row.startswith("site"))
+        self.assertEqual(line.count("|"), 1)
+        self.assertEqual(line.split("|", 1)[1].strip(), "disabled=true")
+
+    def test_ui_remove_cancel_does_not_change_list_or_last_result(self):
+        self.run_cli("ui", "add", "example.org")
+        before = (self.conf / ".ui/result").read_bytes()
+        self.script("osascript", "exit 1")
+        self.run_cli("ui", "remove", "example.org")
+        self.assertEqual(self.run_cli("list").stdout, "example.org\n")
+        self.assertEqual((self.conf / ".ui/result").read_bytes(), before)
+
+    def test_ui_remove_confirmed_updates_list(self):
+        self.run_cli("add", "example.org")
+        self.script("osascript", "printf 'confirmed-remove\\n'")
+        self.run_cli("ui", "remove", "example.org")
+        self.assertEqual(self.run_cli("list").stdout, "")
+        out = self.run_cli("ui", "render").stdout
+        self.assertIn("已從清單移除", out)
+        self.assertIn("連線狀態", out)
+        self.assertNotIn("儲存", out)
+        self.assertNotIn("路由", out)
+
+    def test_ui_remove_requires_explicit_confirmation_not_only_success_exit(self):
+        self.run_cli("ui", "add", "example.org")
+        self.script("osascript", "exit 0")
+        self.run_cli("ui", "remove", "example.org")
+        self.assertEqual(self.run_cli("list").stdout, "example.org\n")
+
+    def test_ui_doctor_still_checks_routing_support(self):
+        self.run_cli("ui", "doctor")
+        out = self.run_cli("ui", "render").stdout
+        self.assertIn("無法確認", out)
+        self.assertIn("請", out)
+        self.assertIn("未偵測到", (self.conf / ".ui/output").read_text())
+
+    def test_ui_interrupted_caller_keeps_supervision_and_duplicate_lock(self):
+        started = self.base / "hook-started"
+        hook = self.script("slow hook", f"touch {shlex.quote(str(started))}; sleep 1")
+        self.run_cli("config", "hooks", str(hook), str(hook))
+        caller = subprocess.Popen([str(CLI), "ui", "connect"], env=self.env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 5
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(started.exists(), "provider hook did not start")
+            caller.kill()
+            caller.wait(timeout=2)
+            self.run_cli("ui", "add", "second.example")
+            self.assertEqual(self.run_cli("list").stdout, "")
+            deadline = time.monotonic() + 5
+            while "進行中" in self.run_cli("ui", "render").stdout and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertIn("已送出 VPN 連線要求", self.run_cli("ui", "render").stdout)
+            self.run_cli("ui", "add", "second.example")
+            self.assertEqual(self.run_cli("list").stdout, "second.example\n")
+        finally:
+            if caller.poll() is None:
+                caller.kill()
+            caller.wait(timeout=2)
+
+    def test_ui_cache_corruption_is_not_silently_hidden(self):
+        self.run_cli("ui", "add", "example.org")
+        (self.conf / ".ui/result").write_bytes(b"\xff\xfe")
+        self.run_cli("ui", "render", ok=False)
+        self.env["VPN_SPLIT_BIN"] = str(CLI)
+        out = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=self.env,
+                             capture_output=True, text=True, timeout=15, check=True).stdout
+        self.assertIn("無法讀取上次結果", out)
+
+    def test_ui_health_missing_site_result_is_reported_as_incomplete(self):
+        self.run_cli("add", "example.org", "second.example")
+        self.script("curl", '''case "$*" in
+*second.example*) printf 'invalid';;
+*) printf '203.0.113.20 200 0.2';;
+esac''')
+        self.run_cli("ui", "health")
+        out = self.run_cli("ui", "render").stdout
+        self.assertIn("example.org", out)
+        self.assertIn("部分", out)
+        self.assertIn("未取得", out)
+
+    def test_ui_completion_dialog_shows_readable_result_without_terminal(self):
+        self.speed_fixtures()
+        self.env["SWIFTBAR"] = "1"
+        self.script("osascript", 'printf "%s\\n" "$@" > "$CALL_LOG"')
+        self.run_cli("ui", "speedtest", "direct")
+        self.assertTrue((self.base / "calls").exists(), "completion did not present a result")
+        dialog = (self.base / "calls").read_text()
+        self.assertIn("40.0 Mbps", dialog)
+        self.assertNotIn("en0", dialog)
+
+    def test_menu_recent_result_precedes_connection_details(self):
+        self.run_cli("ui", "add", "example.org")
+        self.env["VPN_SPLIT_BIN"] = str(CLI)
+        out = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=self.env,
+                             capture_output=True, text=True, timeout=15, check=True).stdout
+        self.assertLess(out.index("最近操作"), out.index("VPN：未連線"))
 
     def test_info_reports_provider_for_menu(self):
         self.assertIn("provider=manual\n", self.run_cli("info").stdout)

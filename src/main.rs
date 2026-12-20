@@ -9,7 +9,10 @@ mod install;
 mod journal;
 mod routes;
 mod sys;
+mod transfer;
+mod transfer_ui;
 mod txn;
+mod ui;
 
 use config::{EditAction, Mode, Paths, Provider};
 use error::{CmdResult, Failure};
@@ -116,6 +119,8 @@ fn run(args: &[String]) -> CmdResult {
         }
         "health" => diag::health(&sys::RealSys, &p)?,
         "speedtest" => diag::speedtest(&sys::RealSys, &p, rest)?,
+        "ui" => ui::run(&p, rest)?,
+        "__ui-worker" => ui::worker(&p, rest)?,
         "routing-plan" => diag::routing_plan(&sys::RealSys, &p)?,
         "daemon" => daemon::run(&sys::RealSys, p)?,
         "restore" => daemon::restore(&sys::RealSys, &p)?,
