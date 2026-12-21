@@ -205,6 +205,7 @@ esac''')
 
     def test_no_vpn_menu_and_quoted_actions(self):
         self.run_cli("add", "example.org", "192.0.2.0/24")
+        self.wait_network()
         self.env["VPN_SPLIT_BIN"] = str(CLI)
         result = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=self.env,
                                 capture_output=True, text=True, timeout=15, check=False)
@@ -520,8 +521,163 @@ esac''')
         self.assertIn("40.0 Mbps", dialog)
         self.assertNotIn("en0", dialog)
 
+    def test_ui_list_success_does_not_present_completion_dialog(self):
+        self.env["SWIFTBAR"] = "1"
+        self.env["SWIFTBAR_PLUGIN_PATH"] = "/nonexistent/den-9-test.1m.sh"
+        self.script("osascript", '''printf '%s\\n' "$*" >> "$CALL_LOG"
+case "$*" in *confirmed-remove*) printf 'confirmed-remove\\n';; esac''')
+        self.run_cli("ui", "add", "example.org")
+        self.assertFalse((self.base / "calls").exists(), "successful add opened a dialog")
+        self.run_cli("ui", "remove", "example.org")
+        calls = (self.base / "calls").read_text()
+        self.assertIn("confirmed-remove", calls)
+        self.assertNotIn("操作結果", calls)
+        self.assertEqual(self.run_cli("list").stdout, "")
+
+    def test_ui_list_failure_still_presents_actionable_result(self):
+        self.env["SWIFTBAR"] = "1"
+        self.env["SWIFTBAR_PLUGIN_PATH"] = "/nonexistent/den-9-test.1m.sh"
+        self.script("osascript", 'printf "%s\\n" "$@" > "$CALL_LOG"')
+        self.run_cli("ui", "add", "not a domain")
+        self.assertIn("未能新增", (self.base / "calls").read_text())
+        self.assertEqual(self.run_cli("list").stdout, "")
+
+    def test_ui_duplicate_add_is_not_reported_as_new_item(self):
+        self.run_cli("ui", "add", "example.org")
+        self.run_cli("ui", "add", "https://example.org/path")
+        result = self.run_cli("ui", "render").stdout
+        self.assertIn("已在清單中", result)
+        self.assertNotIn("已新增", result)
+
+    def menu_candidate(self):
+        env = dict(self.env, VPN_SPLIT_BIN=str(CLI))
+        return subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=env,
+                              capture_output=True, text=True, timeout=2, check=True).stdout
+
+    def wait_network(self):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            result = self.run_cli("ui", "menu-info").stdout
+            if "network_state=updating\n" not in result:
+                return result
+            time.sleep(0.05)
+        self.fail("network worker did not finish")
+
+    def test_menu_list_and_result_do_not_wait_for_network(self):
+        self.run_cli("ui", "add", "example.org")
+        self.script("curl", 'sleep 5; exit 7')
+        self.script("dscacheutil", 'sleep 3; exit 1')
+        start = time.monotonic()
+        try:
+            out = self.menu_candidate()
+        except subprocess.TimeoutExpired:
+            self.fail("menu waited for network probes instead of rendering the list")
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 1.5)
+        self.assertIn("example.org", out)
+        self.assertIn("已新增", out)
+        self.assertIn("背景更新中", out)
+        # Also wait for the bounded task before the fixture directory is removed.
+        self.wait_network()
+
+    def test_menu_network_cache_is_deduplicated_and_tracks_current_list(self):
+        self.run_cli("add", "example.org")
+        self.script("curl", '''printf 'probe\\n' >> "$CALL_LOG"
+sleep 1
+printf 'ip=203.0.113.7\\nVS_REMOTE 198.51.100.8 0.025\\n' ''')
+        first = self.run_cli("ui", "menu-info").stdout
+        self.assertIn("domain=example.org unknown -", first)
+        for _ in range(3):
+            self.run_cli("ui", "menu-info")
+        ready = self.wait_network()
+        self.assertIn("network_state=ready\n", ready)
+        self.assertIn("current_ip=203.0.113.7", ready)
+        self.assertEqual((self.base / "calls").read_text().splitlines(), ["probe"])
+        self.run_cli("remove", "example.org")
+        self.run_cli("add", "second.example")
+        changed = self.run_cli("ui", "menu-info").stdout
+        self.assertNotIn("domain=example.org", changed)
+        self.assertIn("domain=second.example unknown -", changed)
+        self.assertIn("current_ip=\n", changed)
+        self.wait_network()
+
+    def test_menu_cold_start_does_not_assume_routing_is_writable(self):
+        self.run_cli("add", "example.org")
+        self.script("curl", "sleep 1; exit 7")
+        out = self.menu_candidate()
+        line = next(row for row in out.splitlines() if row.startswith("新增網域或 IP"))
+        self.assertIn("disabled=true", line)
+        self.assertNotIn("bash=", line)
+        self.wait_network()
+
+    def test_menu_unknown_wildcard_count_is_not_zero(self):
+        self.run_cli("add", "*.example.org")
+        self.script("curl", "sleep 1; exit 7")
+        out = self.menu_candidate()
+        self.assertNotIn("已學到 0 個 IP", out)
+        self.assertIn("數量待查詢", out)
+        self.wait_network()
+
+    def test_menu_external_readonly_survives_list_cache_invalidation(self):
+        self.observed_warp_fixtures()
+        self.run_cli("ui", "menu-info")
+        self.wait_network()
+        self.run_cli("add", "example.org")
+        self.script("curl", "sleep 1; exit 7")
+        out = self.menu_candidate()
+        line = next(row for row in out.splitlines() if row.startswith("新增網域或 IP"))
+        self.assertIn("disabled=true", line)
+        self.assertNotIn("bash=", line)
+        self.wait_network()
+
+    def test_menu_expired_snapshot_cannot_claim_current_routes(self):
+        self.run_cli("add", "example.org")
+        self.env["CURL_MODE"] = "probe"
+        self.wait_network()
+        snapshot = self.conf / ".ui/network/snapshot"
+        _, key, raw = snapshot.read_text().split("\n", 2)
+        snapshot.write_text(f"{int(time.time()) - 600}\n{key}\n{raw}")
+        info = self.run_cli("ui", "menu-info").stdout
+        self.assertIn("network_state=failed\n", info)
+        self.assertIn("current_ip=\n", info)
+        self.assertNotIn("current_ip=203.0.113.7", info)
+        self.assertIn("domain=example.org unknown -", info)
+
+    def test_menu_discards_snapshot_if_configuration_changes_mid_probe(self):
+        self.run_cli("add", "example.org")
+        self.script("curl", '''printf 'probe\\n' >> "$CALL_LOG"
+sleep 1
+exit 7''')
+        self.run_cli("ui", "menu-info")
+        deadline = time.monotonic() + 3
+        while not (self.base / "calls").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue((self.base / "calls").exists())
+        self.run_cli("remove", "example.org")
+        self.run_cli("add", "second.example")
+        ready = self.wait_network()
+        self.assertNotIn("domain=example.org", ready)
+        self.assertIn("domain=second.example", ready)
+        self.assertEqual((self.base / "calls").read_text().splitlines(), ["probe", "probe"])
+
+    def test_menu_network_timeout_is_visible_and_releases_the_lock(self):
+        self.script("curl", '''printf '%s\\n' $$ >> "$CALL_LOG"
+sleep 30
+exit 7''')
+        start = time.monotonic()
+        self.run_cli("ui", "menu-info")
+        info = self.wait_network()
+        self.assertLess(time.monotonic() - start, 18)
+        self.assertIn("network_state=failed\n", info)
+        self.assertEqual(len((self.base / "calls").read_text().splitlines()), 1)
+        out = self.menu_candidate()
+        self.assertIn("更新失敗或逾時", out)
+        with (self.conf / ".ui/network/lock").open("r+") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_menu_recent_result_precedes_connection_details(self):
         self.run_cli("ui", "add", "example.org")
+        self.wait_network()
         self.env["VPN_SPLIT_BIN"] = str(CLI)
         out = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=self.env,
                              capture_output=True, text=True, timeout=15, check=True).stdout
@@ -719,6 +875,7 @@ exit "$exitcode"''')
         status = self.run_cli("status").stdout
         self.assertIn("路由由 VPN App 管理", status)
         self.assertNotIn("已套用（VPN", status)
+        self.wait_network()
         self.env["VPN_SPLIT_BIN"] = str(CLI)
         menu = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=self.env,
                               capture_output=True, text=True, timeout=15, check=False)

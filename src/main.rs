@@ -121,6 +121,7 @@ fn run(args: &[String]) -> CmdResult {
         "speedtest" => diag::speedtest(&sys::RealSys, &p, rest)?,
         "ui" => ui::run(&p, rest)?,
         "__ui-worker" => ui::worker(&p, rest)?,
+        "__ui-network" if rest.is_empty() => ui::network::worker(&p).map_err(|e| e.to_string())?,
         "routing-plan" => diag::routing_plan(&sys::RealSys, &p)?,
         "daemon" => daemon::run(&sys::RealSys, p)?,
         "restore" => daemon::restore(&sys::RealSys, &p)?,
