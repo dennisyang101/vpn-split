@@ -32,7 +32,7 @@ feedback=$("$BIN" ui render 2>/dev/null) || feedback='無法讀取上次結果�
 show_feedback() {
   if [[ -n $feedback ]]; then printf '%s\n' '---' '最近操作' "$feedback"; fi
 }
-if ! info=$("$BIN" info 2>/dev/null); then
+if ! info=$("$BIN" ui menu-info 2>/dev/null); then
   printf 'VPN ? | sfimage=exclamationmark.triangle\n---\n無法讀取狀態，請檢查設定\n'
   printf '檢查設定 | bash=%s param1=doctor terminal=false refresh=true\n' "$(quote "$SELF")"
   show_feedback
@@ -47,9 +47,12 @@ connected=$(get connected); desired=$(get mode); applied=$(get applied_mode)
 provider=$(get provider); iface=$(get iface); daemon=$(get daemon)
 routing_kind=$(get routing_kind)
 case $routing_kind in
-  managed|external|unverified) ;;
+  managed|external|unverified|pending) ;;
   *) printf 'VPN ? | sfimage=exclamationmark.triangle\n---\n無法辨識路由狀態，請一併更新 CLI 與選單\n'; exit 0;;
 esac
+readonly=false; readonly_reason='VPN App 管理路由'
+if [[ $routing_kind == external || $routing_kind == pending ]]; then readonly=true; fi
+if [[ $routing_kind == pending ]]; then readonly_reason='等待網路管理狀態確認'; fi
 case $connected in
   yes) printf 'VPN | sfimage=arrow.triangle.branch\n';;
   no) printf 'IP | sfimage=network\n';;
@@ -58,6 +61,17 @@ esac
 printf '%s\n' '---'
 show_feedback
 if [[ -n $feedback ]]; then printf '%s\n' '---'; fi
+network_state=$(get network_state); network_age=$(get network_age)
+if [[ -n $network_state ]]; then
+  if [[ $network_age =~ ^[0-9]+$ ]]; then
+    printf '以下網路狀態：%s 秒前的檢查結果（非即時） | disabled=true\n' "$network_age"
+  fi
+  case $network_state in
+    updating) printf '網路狀態背景更新中；清單已更新 | disabled=true\n';;
+    stale) printf '網路狀態已過期，請重新整理 | disabled=true\n';;
+    failed) printf '網路狀態更新失敗或逾時，請稍後重新整理 | disabled=true\n';;
+  esac
+fi
 case $connected in
   yes) printf 'VPN：已連線\n';;
   no) printf 'VPN：未連線\n';;
@@ -72,12 +86,15 @@ elif [[ $connected == yes && $daemon == running && ( $applied == split || $appli
   printf '路由模式：%s' "$(mode_name "$applied")"
   if [[ $desired != "$applied" ]]; then printf '（待切換）'; fi
   printf '\n'
+elif [[ -n $network_state && -z $network_age ]]; then
+  printf '分流：等待背景檢查，尚未確認是否生效\n'
 else
   printf '分流：未啟用\n'
 fi
 current=$(get current_ip); via=$(get current_iface); vpn=$(get vpn_ip)
 if [[ -z $current ]]; then
-  printf '目前出口 IP：取得失敗\n'
+  if [[ $network_state == updating ]]; then printf '目前出口 IP：背景更新中\n'
+  else printf '目前出口 IP：取得失敗\n'; fi
 elif [[ -n $iface && $via == "$iface" ]]; then
   printf 'VPN 出口 IP：%s\n' "$current"
 elif [[ $via =~ ^(en|bridge|bond|vlan)[0-9]+$ ]]; then
@@ -98,14 +115,15 @@ case $provider in
     if [[ $connected == yes ]]; then action '中斷 VPN' disconnect
     elif [[ $connected == no ]]; then action '連線 VPN' connect; fi;;
 esac
-if [[ $routing_kind == external ]]; then
-  printf '路由由 VPN App 管理，無法切換路由模式 | disabled=true\n'
+if [[ $readonly == true ]]; then
+  if [[ $routing_kind == external ]]; then printf '路由由 VPN App 管理，無法切換路由模式 | disabled=true\n'
+  else printf '%s，無法切換路由模式 | disabled=true\n' "$readonly_reason"; fi
 else
   if [[ $desired == full ]]; then next='split'; else next='full'; fi
   printf '設定為%s | bash=%s param1=mode param2=%s terminal=false refresh=true\n' "$(mode_name "$next")" "$(quote "$SELF")" "$next"
 fi
 printf '%s\n' '---' '走 VPN 的網域與 IP'
-if [[ $routing_kind == external ]]; then printf '清單目前唯讀（路由由 VPN App 管理） | disabled=true\n'; fi
+if [[ $readonly == true ]]; then printf '清單目前唯讀（%s） | disabled=true\n' "$readonly_reason"; fi
 targets=0
 while IFS= read -r line; do
   [[ $line == domain=* ]] || continue
@@ -115,19 +133,20 @@ while IFS= read -r line; do
   case $path in vpn) mark='✓'; how='目前走 VPN';; direct) mark='✗'; how='目前直連';; wildcard) mark='*'; how='萬用網域，解析時自動加入';; *) mark='?'; how='路徑不明';; esac
   printf '%s %s\n' "$mark" "$name"
   printf -- '--%s | disabled=true\n' "$how"
-  if [[ $path == wildcard ]]; then printf -- '--已學到 %s 個 IP | disabled=true\n' "$ip"
+  if [[ $path == wildcard && $ip == - ]]; then printf '%s\n' '--已學到的 IP 數量待查詢 | disabled=true'
+  elif [[ $path == wildcard ]]; then printf -- '--已學到 %s 個 IP | disabled=true\n' "$ip"
   else printf -- '--伺服器 IP：%s | disabled=true\n' "$ip"; fi
-  if [[ $routing_kind == external ]]; then printf '%s\n' '--無法移除（VPN App 管理路由） | disabled=true'
+  if [[ $readonly == true ]]; then printf -- '--無法移除（%s） | disabled=true\n' "$readonly_reason"
   else printf -- '--從清單移除 | bash=%s param1=remove param2=%s terminal=false refresh=true\n' "$(quote "$SELF")" "$(quote "$name")"; fi
 done <<< "$info"
 [[ $targets == 1 ]] || printf '尚未新增網域或 IP | disabled=true\n'
-if [[ $routing_kind == external ]]; then
-  printf '%s\n' '新增網域或 IP…（VPN App 管理路由） | disabled=true' '編輯清單（VPN App 管理路由） | disabled=true'
+if [[ $readonly == true ]]; then
+  printf '新增網域或 IP…（%s） | disabled=true\n編輯清單（%s） | disabled=true\n' "$readonly_reason" "$readonly_reason"
 else
   printf '新增網域或 IP… | bash=%s param1=add terminal=false refresh=true\n' "$(quote "$SELF")"
   printf '編輯清單 | bash=/usr/bin/open param1=-t param2=%s terminal=false\n' "$(quote "$CONF_DIR/hosts.txt")"
 fi
-if [[ $routing_kind == external ]]; then
+if [[ $readonly == true ]]; then
   printf '匯入清單…（清單唯讀） | disabled=true\n'
 else
   action '匯入清單…' import
@@ -136,7 +155,7 @@ action '匯出清單…' export
 printf '%s\n' '---' '診斷'
 action '--查看連線與分流狀態' status
 action '--測試清單目標的 HTTPS 連線' health
-if [[ $routing_kind == external ]]; then printf '%s\n' '--直連測速（10 MB，外部 VPN 管理模式停用） | disabled=true'
+if [[ $readonly == true ]]; then printf -- '--直連測速（10 MB，%s） | disabled=true\n' "$readonly_reason"
 else printf -- '--直連測速（10 MB） | bash=%s param1=speedtest param2=direct terminal=false refresh=true\n' "$(quote "$SELF")"; fi
 if [[ $connected == yes && $iface =~ ^utun[0-9]+$ ]]; then
   printf -- '--VPN 測速（10 MB） | bash=%s param1=speedtest param2=vpn terminal=false refresh=true\n' "$(quote "$SELF")"

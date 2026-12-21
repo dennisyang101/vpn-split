@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub(crate) mod network;
 
 fn now() -> u64 {
     SystemTime::now()
@@ -318,6 +319,9 @@ fn present_result(message: &str) {
         "-e", "end run", &readable]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 pub fn run(p: &Paths, args: &[String]) -> CmdResult {
+    if args == ["menu-info"] {
+        return network::render(p).map_err(|e| e.to_string().into());
+    }
     if matches!(args.first().map(String::as_str), Some("render" | "details")) {
         return worker(p, args);
     }
@@ -416,6 +420,12 @@ fn run_inner(p: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error
     }
     save(&dir, "result", &format!("{}\nrunning\n", now()))?;
     refresh();
+    let already_listed = action == "add"
+        && crate::entry::normalize(&rest[0])
+            .ok()
+            .is_some_and(|target| {
+                crate::config::entries(p).is_ok_and(|entries| entries.contains(&target))
+            });
     let cli_args = if action == "status" {
         vec!["info".into()]
     } else {
@@ -426,18 +436,22 @@ fn run_inner(p: &Paths, args: &[String]) -> Result<(), Box<dyn std::error::Error
         &cli_args,
         Duration::from_secs(if action == "health" { 120 } else { 45 }),
     );
+    let succeeded = matches!(&result, Ok((true, false, _)));
     let message = match result {
         Ok((_, true, _)) => {
             "操作逾時，結果未確認\n請檢查網路與 VPN 狀態後重試；若剛才變更設定，請先重新整理確認"
                 .into()
         }
+        Ok((true, false, _)) if already_listed => "此項目已在清單中，未重複新增".into(),
         Ok((ok, _, raw)) => summary(action, rest, ok, &raw),
         Err(_) => "操作未完成\n請確認設定目錄可以讀寫，並重新檢查狀態後再試".into(),
     };
     save(&dir, "result", &format!("{}\ndone\n{message}\n", now()))?;
     drop(guard);
     refresh();
-    present_result(&message);
+    if !succeeded || !matches!(action, "add" | "remove") {
+        present_result(&message);
+    }
     Ok(())
 }
 
