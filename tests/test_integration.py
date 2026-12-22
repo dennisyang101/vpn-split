@@ -675,13 +675,81 @@ exit 7''')
         with (self.conf / ".ui/network/lock").open("r+") as guard:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    def test_menu_recent_result_precedes_connection_details(self):
+    def test_menu_recent_result_is_collapsed_after_current_state_and_actions(self):
         self.run_cli("ui", "add", "example.org")
         self.wait_network()
-        self.env["VPN_SPLIT_BIN"] = str(CLI)
-        out = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=self.env,
-                             capture_output=True, text=True, timeout=15, check=True).stdout
-        self.assertLess(out.index("最近操作"), out.index("VPN：未連線"))
+        out = self.menu_candidate()
+        rows = out.splitlines()
+        self.assertIn("上次操作結果", rows)
+        entry = rows.index("上次操作結果")
+        self.assertLess(rows.index("VPN：未連線"), entry)
+        self.assertLess(out.index('param1="doctor"'), out.index("上次操作結果"))
+        self.assertRegex(rows[entry + 1],
+                         r"^--上次操作：[0-9]+ 秒前（僅代表當時狀態） \| disabled=true$")
+        self.assertEqual(rows[entry + 2:entry + 4], [
+            "--已新增至清單；既有項目不會重複新增 | disabled=true",
+            "--請重新整理確認實際路徑，儲存不代表路由已套用 | disabled=true",
+        ])
+        self.assertIn("--查看上次操作的技術輸出… | bash=", out)
+        self.assertIn("param1=ui param2=details terminal=false", out)
+        self.assertNotIn("最近操作", rows)
+        self.assertNotIn("---\n---", out)
+
+    def test_menu_without_history_has_no_empty_result_section(self):
+        self.wait_network()
+        out = self.menu_candidate()
+        self.assertNotIn("上次操作結果", out)
+        self.assertNotIn("最近操作", out)
+        self.assertNotIn("---\n---", out)
+        self.assertIn("VPN：未連線", out)
+        self.assertIn("重新整理 | refresh=true", out)
+
+    def test_menu_result_read_failure_is_collapsed_and_keeps_diagnostics(self):
+        self.run_cli("ui", "add", "example.org")
+        self.wait_network()
+        (self.conf / ".ui/result").write_bytes(b"\xff\xfe")
+        out = self.menu_candidate()
+        self.assertIn("上次操作結果\n--無法讀取上次結果，請重新檢查 | disabled=true", out)
+        self.assertLess(out.index("VPN：未連線"), out.index("上次操作結果"))
+        self.assertIn('param1="doctor"', out)
+        self.assertIn("param1=ui param2=details terminal=false", out)
+
+    def test_menu_state_failure_preserves_collapsed_result_and_recovery(self):
+        for history in ("absent", "present", "unreadable"):
+            with self.subTest(history=history):
+                if history != "absent":
+                    self.run_cli("ui", "add", "example.org")
+                if history == "unreadable":
+                    (self.conf / ".ui/result").write_bytes(b"\xff\xfe")
+                (self.conf / ".ui").mkdir(exist_ok=True)
+                (self.conf / ".ui/network").write_text("not a directory\n")
+                try:
+                    self.run_cli("ui", "menu-info", ok=False)
+                    out = self.menu_candidate()
+                finally:
+                    (self.conf / ".ui/network").unlink()
+                self.assertIn("無法讀取狀態，請檢查設定", out)
+                self.assertIn("param1=doctor terminal=false refresh=true", out)
+                self.assertIn("進階資訊\n--查看上次操作的技術輸出…", out)
+                self.assertIn("param1=ui param2=details terminal=false", out)
+                self.assertIn("重新整理 | refresh=true", out)
+                self.assertNotIn("---\n---", out)
+                if history == "absent":
+                    self.assertNotIn("上次操作結果", out)
+                else:
+                    self.assertLess(out.index("無法讀取狀態"), out.index("上次操作結果"))
+                    expected = "--已新增" if history == "present" else "--無法讀取上次結果"
+                    self.assertIn(expected, out)
+
+    def test_ui_failed_diagnostic_still_presents_immediate_result(self):
+        self.speed_fixtures()
+        self.env.update(SWIFTBAR="1", SPEED_CURL_EXIT="7")
+        self.script("osascript", 'printf "%s\\n" "$@" > "$CALL_LOG"')
+        self.run_cli("ui", "speedtest", "direct")
+        dialog = (self.base / "calls").read_text()
+        self.assertIn("操作結果", dialog)
+        self.assertIn("測速未完成", dialog)
+        self.assertIn("測速未完成", self.run_cli("ui", "render").stdout)
 
     def test_info_reports_provider_for_menu(self):
         self.assertIn("provider=manual\n", self.run_cli("info").stdout)
