@@ -30,12 +30,21 @@ case ${1:-} in
 esac
 feedback=$("$BIN" ui render 2>/dev/null) || feedback='無法讀取上次結果，請重新檢查 | disabled=true'
 show_feedback() {
-  if [[ -n $feedback ]]; then printf '%s\n' '---' '最近操作' "$feedback"; fi
+  if [[ -n $feedback ]]; then
+    printf '%s\n' '---' '上次操作結果'
+    while IFS= read -r line; do printf -- '--%s\n' "$line"; done <<< "$feedback"
+  fi
+}
+show_advanced() {
+  printf '%s\n' '---' '進階資訊'
+  printf -- '--查看上次操作的技術輸出… | bash=%s param1=ui param2=details terminal=false\n' "$(quote "$BIN")"
+  printf '重新整理 | refresh=true\n'
 }
 if ! info=$("$BIN" ui menu-info 2>/dev/null); then
   printf 'VPN ? | sfimage=exclamationmark.triangle\n---\n無法讀取狀態，請檢查設定\n'
   printf '檢查設定 | bash=%s param1=doctor terminal=false refresh=true\n' "$(quote "$SELF")"
   show_feedback
+  show_advanced
   exit 0
 fi
 get() { awk -F= -v k="$1" '$1==k {sub(/^[^=]*=/, ""); print; exit}' <<< "$info"; }
@@ -59,8 +68,6 @@ case $connected in
   *) printf 'VPN ? | sfimage=questionmark.circle\n';;
 esac
 printf '%s\n' '---'
-show_feedback
-if [[ -n $feedback ]]; then printf '%s\n' '---'; fi
 network_state=$(get network_state); network_age=$(get network_age)
 if [[ -n $network_state ]]; then
   if [[ $network_age =~ ^[0-9]+$ ]]; then
@@ -163,6 +170,5 @@ else
   printf '%s\n' '--VPN 測速（10 MB） | disabled=true'
 fi
 action '--檢查設定與路由' doctor
-printf '%s\n' '---' '進階資訊'
-printf -- '--查看上次操作的技術輸出… | bash=%s param1=ui param2=details terminal=false\n' "$(quote "$BIN")"
-printf '重新整理 | refresh=true\n'
+show_feedback
+show_advanced
