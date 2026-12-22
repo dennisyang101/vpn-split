@@ -10,7 +10,7 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - uses: actions/checkout@v4
-      - run: brew install shellcheck actionlint
+      - run: bash scripts/install-ci-tools.sh
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"

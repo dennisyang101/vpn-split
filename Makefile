@@ -1,4 +1,4 @@
-SHELLS := menu/vpn-split.1m.sh scripts/install.sh
+SHELLS := menu/vpn-split.1m.sh scripts/install.sh scripts/install-ci-tools.sh
 TARGETS := aarch64-apple-darwin x86_64-apple-darwin
 ASSET := vpn-split-macos-universal.tar.gz
 export MACOSX_DEPLOYMENT_TARGET := 11.0
