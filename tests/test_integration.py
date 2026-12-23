@@ -1,10 +1,12 @@
-"""Sandboxed CLI, menu, installer, and trust-boundary checks. No live network operations."""
+"""Sandboxed CLI, menu, installer, and trust-boundary checks. No external network operations."""
 
 import fcntl
+import http.server
 import os
 import shlex
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -212,7 +214,7 @@ esac''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("VPN：未連線", result.stdout)
         self.assertIn("目前出口 IP：取得失敗", result.stdout)
-        for label in ("手動模式，請至 VPN App 連線", "新增網域或 IP", "編輯清單", "直連測速（10 MB）", "測試清單目標的 HTTPS 連線", "192.0.2.0/24"):
+        for label in ("手動模式，請至 VPN App 連線", "新增網域或 IP", "編輯清單", "直連測速（最高 250 MB）", "測試清單目標的 HTTPS 連線", "192.0.2.0/24"):
             self.assertIn(label, result.stdout)
         edit = next(line for line in result.stdout.splitlines() if line.startswith("編輯清單"))
         attrs = dict(token.split("=", 1) for token in shlex.split(edit.split("|", 1)[1]))
@@ -283,7 +285,7 @@ esac''')
             self.assertTrue(line.startswith("--"), line)
             attrs = dict(token.split("=", 1) for token in shlex.split(line.split("|", 1)[1]))
             if mode == "vpn":
-                self.assertEqual(line, "--VPN 測速（10 MB） | disabled=true")
+                self.assertEqual(line, "--VPN 測速（最高 250 MB） | disabled=true")
                 continue
             self.assertEqual(attrs["param1"], command)
             if mode:
@@ -362,9 +364,22 @@ esac''')
         self.run_cli("ui", "speedtest", "direct")
         out = self.run_cli("ui", "render").stdout
         self.assertIn("40.0 Mbps", out)
+        self.assertIn("持續下載估計", out)
+        self.assertIn("speed.cloudflare.com", out)
+        self.assertIn("40 MB", out)
+        self.assertIn("6.000 s", out)
         self.assertIn("直連", out)
         self.assertNotIn("en0", out)
         self.assertNotIn("bytes", out)
+
+    def test_ui_speedtest_labels_cap_limited_sample_as_short(self):
+        self.speed_fixtures()
+        self.env["SPEED_OUTPUT"] = "10000000 0.2 198.51.100.8 200 192.0.2.44 0 0 0 0 0"
+        self.run_cli("ui", "speedtest", "direct")
+        out = self.run_cli("ui", "render").stdout
+        self.assertIn("短下載平均", out)
+        self.assertNotIn("持續下載估計", out)
+        self.assertIn("流量上限", out)
 
     def test_ui_health_empty_list_is_not_a_successful_website_test(self):
         self.run_cli("ui", "health")
@@ -761,6 +776,7 @@ exit 7''')
         self.assertIn("provider=hooks\n", self.run_cli("info").stdout)
 
     def speed_fixtures(self):
+        self.script("dscacheutil", 'printf "ip_address: 198.51.100.8\\n"')
         self.env.update(SPEED_OUTPUT="10000000 2.000 198.51.100.8 200 192.0.2.44",
                         SPEED_CURL_EXIT="0", SPEED_ROUTE_IFACE="en0", SPEED_ROUTE_EXIT="0",
                         SPEED_IFCONFIG_EXIT="0", SPEED_DEFAULT="en0", SPEED_CHANGE="no",
@@ -770,7 +786,9 @@ if [ "$SPEED_CHANGE" = yes ] && [ -f "$SPEED_MARK" ]; then exit 0; fi
 case "$SPEED_DEFAULT" in
  none) ;;
  multiple) printf 'default 192.0.2.1 UGSc en0\ndefault 192.0.2.2 UGSc en1\n';;
- *) printf 'default 192.0.2.1 UGSc %s\n' "$SPEED_DEFAULT";;
+ *) gateway=192.0.2.1
+    if [ "${SPEED_GATEWAY_CHANGE:-no}" = yes ] && [ -f "$SPEED_MARK" ]; then gateway=192.0.2.2; fi
+    printf 'default %s UGSc %s\n' "$gateway" "$SPEED_DEFAULT";;
 esac
 if [ "$VPN_MODE" = supported ]; then printf '0/1 10.8.0.1 UGSc utun7\n128.0/1 10.8.0.1 UGSc utun7\n'; fi''')
         self.script("ifconfig", '''if [ "$1" = en0 ]; then
@@ -779,13 +797,26 @@ else
  printf 'utun7: flags=8051<UP,POINTOPOINT,RUNNING>\n    inet 10.8.0.2 --> 10.8.0.1 netmask 0xffffffff\n'
 fi
 exit "$SPEED_IFCONFIG_EXIT"''')
-        self.script("curl", '''printf 'curl\n' >> "$CALL_LOG"
+        self.script("curl", '''if [ "$1 $2" = '-q --version' ]; then
+ printf 'curl %s (test-host) libcurl/test\n' "${SPEED_CURL_VERSION:-8.7.1}"; exit 0
+fi
+printf 'curl\n' >> "$CALL_LOG"
 printf '%s\n' "$@" > "$SPEED_MARK"
 for key in http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; do
  eval 'value=${'"$key"'-}'
  [ -z "$value" ] || exit 91
 done
-printf '%s' "$SPEED_OUTPUT"
+index=0
+for arg do
+ case "$arg" in https://speed.cloudflare.com/__down*)
+  index=$((index + 1))
+  set -- $SPEED_OUTPUT
+  if [ "$#" = 5 ]; then
+   connects=0; [ "$index" != 1 ] || connects=1
+   printf '%s 0 0 0 0 %s\n' "$SPEED_OUTPUT" "$connects"
+  else printf '%s\n' "$SPEED_OUTPUT"; fi;;
+ esac
+done
 exit "$SPEED_CURL_EXIT"''')
         self.script("route", '''[ "$1 $2 $3" = '-n get -ifscope' ] || exit 99
 printf 'scope:%s:%s\n' "$4" "$5" >> "$CALL_LOG"
@@ -800,7 +831,9 @@ exit "$SPEED_ROUTE_EXIT"''')
                 self.env.update(VPN_MODE="supported", SPEED_ROUTE_IFACE=iface,
                                 SPEED_OUTPUT=f"10000000 2.000 198.51.100.8 200 {local}")
                 out = self.run_cli("speedtest", kind).stdout
-                self.assertEqual(out, f"{label} 測速：介面 {iface}，下載 10000000 bytes，耗時 2.000 s，平均 40.0 Mbps\n")
+                self.assertIn(f"{label} 測速：介面 {iface}，持續下載估計，平均 40.0 Mbps\n", out)
+                self.assertIn("effective_bytes=30000000\n", out)
+                self.assertIn("downloaded_bytes=40000000\n", out)
                 args = (self.base / "speed-done").read_text().splitlines()
                 self.assertEqual(args[0], "-q")
                 self.assertEqual(args[args.index("--interface") + 1], "if!" + iface)
@@ -811,6 +844,130 @@ exit "$SPEED_ROUTE_EXIT"''')
         self.assertNotIn("launchctl", (self.base / "calls").read_text())
         self.assertFalse(self.conf.joinpath("hosts.txt").exists())
         self.assertFalse(self.conf.joinpath("mode").exists())
+
+    def test_speedtest_excludes_warmup_and_reports_sampling_definition(self):
+        self.speed_fixtures()
+        self.env["SPEED_OUTPUT"] = "10000000 2.000 198.51.100.8 200 192.0.2.44 0.500 0.010 0.100 0.200 0"
+        out = self.run_cli("speedtest", "direct").stdout
+        self.assertIn("measurement=sustained", out)
+        self.assertIn("effective_bytes=60000000", out)
+        self.assertIn("transfer_seconds=9.000000", out)
+        self.assertIn("warmup_bytes=20000000", out)
+        self.assertIn("mbps=53.3", out)
+
+    def test_speedtest_insufficient_duration_is_not_a_speed(self):
+        self.speed_fixtures()
+        self.env["SPEED_OUTPUT"] = "10000000 0.020 198.51.100.8 200 192.0.2.44 0.010 0.001 0.002 0.003 0"
+        result = self.run_cli("speedtest", "direct", ok=False)
+        self.assertNotIn("Mbps", result.stdout)
+        self.assertIn("取樣不足", result.stderr)
+
+    def test_speedtest_caps_all_downloads_including_each_batch_warmup(self):
+        self.speed_fixtures()
+        self.env["SPEED_OUTPUT"] = "10000000 0.2 198.51.100.8 200 192.0.2.44 0 0 0 0 0"
+        out = self.run_cli("speedtest", "direct").stdout
+        fields = dict(line.split("=", 1) for line in out.splitlines()[1:] if not line.startswith("sample="))
+        self.assertEqual(fields["measurement"], "short")
+        self.assertEqual(fields["downloaded_bytes"], "240000000")
+        self.assertEqual(fields["effective_bytes"], "180000000")
+        self.assertEqual(fields["warmup_bytes"], "60000000")
+        self.assertEqual(fields["transfer_seconds"], "3.600000")
+        samples = [line for line in out.splitlines() if line.startswith("sample=")]
+        self.assertEqual(len(samples), 24)
+        self.assertEqual(sum("warmup=true" in line for line in samples), 6)
+
+    def test_speedtest_does_not_count_reconnections_as_warmed_samples(self):
+        self.speed_fixtures()
+        self.env["SPEED_OUTPUT"] = "10000000 2 198.51.100.8 200 192.0.2.44 0.5 0.01 0.1 0.2 1"
+        result = self.run_cli("speedtest", "direct", ok=False)
+        self.assertIn("取樣不足", result.stderr)
+        self.assertNotIn("Mbps", result.stdout)
+
+    def test_speedtest_detects_gateway_change_without_interface_change(self):
+        self.speed_fixtures()
+        self.env["SPEED_GATEWAY_CHANGE"] = "yes"
+        result = self.run_cli("speedtest", "direct", ok=False)
+        self.assertIn("路由已變更", result.stderr)
+        self.assertNotIn("Mbps", result.stdout)
+
+    def test_speedtest_reports_http_rate_limit_without_a_speed(self):
+        self.speed_fixtures()
+        self.env.update(SPEED_CURL_EXIT="22", SPEED_OUTPUT="0 0.1 198.51.100.8 429 192.0.2.44 0.1 0 0 0 1")
+        result = self.run_cli("speedtest", "direct", ok=False)
+        self.assertIn("HTTP 429", result.stderr)
+        self.assertNotIn("Mbps", result.stdout)
+
+    def test_speedtest_rejects_curl_without_unknown_length_size_limit(self):
+        self.speed_fixtures()
+        for version in ("7.64.1", "8.3.0", "unparseable"):
+            with self.subTest(version=version):
+                self.env["SPEED_CURL_VERSION"] = version
+                result = self.run_cli("speedtest", "direct", ok=False)
+                self.assertIn("curl 8.4.0", result.stderr)
+                self.assertNotIn("Mbps", result.stdout)
+                self.assertFalse((self.base / "speed-done").exists())
+
+    def test_speedtest_accepts_size_limit_version_boundary_and_future_major(self):
+        self.speed_fixtures()
+        for version in ("8.4.0", "9.0.0", "10.0.0"):
+            with self.subTest(version=version):
+                self.env["SPEED_CURL_VERSION"] = version
+                self.assertIn("40.0 Mbps", self.run_cli("speedtest", "direct").stdout)
+
+    def test_system_curl_enforces_unknown_length_body_limit(self):
+        version = subprocess.run(["/usr/bin/curl", "-q", "--version"], capture_output=True,
+                                 text=True, check=True).stdout.split()[1]
+        if tuple(map(int, version.split("."))) < (8, 4, 0):
+            self.skipTest("System curl predates unknown-length size enforcement; CLI rejects it")
+
+        class Oversized(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    for _ in range(256):
+                        self.wfile.write(b"x" * 4096)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Oversized) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = subprocess.run(["/usr/bin/curl", "-q", "--noproxy", "*", "--max-time", "5",
+                                         "--max-filesize", "1024", "-sS", "-o", "/dev/null",
+                                         "-w", "%{size_download}", f"http://127.0.0.1:{server.server_port}/"],
+                                        capture_output=True, text=True, timeout=8, check=False)
+                self.assertEqual(result.returncode, 63, result.stderr)
+                self.assertLessEqual(int(result.stdout), 1024)
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+
+    def test_speedtest_detects_external_tunnel_peer_change_on_same_interface(self):
+        self.speed_fixtures()
+        self.env.update(SPEED_ROUTE_IFACE="utun12", SPEED_OUTPUT="10000000 2 198.51.100.8 200 10.8.0.2")
+        self.script("ifconfig", '''peer=10.8.0.1
+[ ! -e "$SPEED_MARK" ] || peer=10.8.0.9
+printf 'utun12: flags=8051<UP,POINTOPOINT,RUNNING>\n inet 10.8.0.2 --> %s netmask 0xffffffff\n' "$peer"''')
+        self.script("route", '''printf 'interface: utun12\ngateway: link#22\n' ''')
+        result = self.run_cli("speedtest", "vpn", ok=False)
+        self.assertNotIn("Mbps", result.stdout)
+
+    def test_speedtest_final_route_check_obeys_absolute_deadline(self):
+        self.speed_fixtures()
+        self.script("route", '''printf 'interface: %s\n' "$SPEED_ROUTE_IFACE"
+[ ! -e "$SPEED_MARK" ] || exec /bin/sleep 46''')
+        start = time.monotonic()
+        result = subprocess.run([str(CLI), "speedtest", "direct"], env=self.env,
+                                capture_output=True, text=True, timeout=48, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Mbps", result.stdout)
+        self.assertLess(time.monotonic() - start, 47)
 
     def test_speedtest_rejects_unavailable_paths_before_downloading(self):
         self.speed_fixtures()
@@ -837,6 +994,7 @@ exit "$SPEED_ROUTE_EXIT"''')
     def test_speedtest_rejects_invalid_transfers_without_fallback(self):
         self.speed_fixtures()
         for output, exit_code in (("10000000 2 198.51.100.8 503 192.0.2.44", "0"),
+                                  ("10000000 2 198.51.100.8 429 192.0.2.44", "0"),
                                   ("999 2 198.51.100.8 200 192.0.2.44", "0"),
                                   ("10000000 0 198.51.100.8 200 192.0.2.44", "0"),
                                   ("10000000 bad 198.51.100.8 200 192.0.2.44", "0"),
@@ -847,7 +1005,7 @@ exit "$SPEED_ROUTE_EXIT"''')
                 self.env.update(SPEED_OUTPUT=output, SPEED_CURL_EXIT=exit_code)
                 result = self.run_cli("speedtest", "direct", ok=False)
                 self.assertNotIn("Mbps", result.stdout)
-        self.assertEqual((self.base / "calls").read_text().splitlines(), ["curl"] * 7)
+        self.assertEqual((self.base / "calls").read_text().splitlines().count("curl"), 8)
 
     def test_speedtest_rejects_unverified_or_changed_interface(self):
         self.speed_fixtures()

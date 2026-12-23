@@ -148,23 +148,27 @@ fn summary(action: &str, args: &[String], ok: bool, raw: &str) -> String {
             connection(&data)
         }
         "speedtest" => {
-            let speed = raw.rsplit_once("平均 ").map(|(_, s)| s.trim());
-            match speed {
-                Some(s)
-                    if s.strip_suffix(" Mbps")
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .is_some_and(|n| n.is_finite() && n > 0.0) =>
-                {
-                    format!(
-                        "{}平均下載速度：{s}\n單次下載 10 MB，非線路峰值",
-                        if args.first().map(String::as_str) == Some("vpn") {
-                            "VPN "
-                        } else {
-                            "直連"
-                        }
-                    )
-                }
-                _ => "未取得有效測速結果，請重試".into(),
+            let number = |key| {
+                field(raw, key)
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite() && *n > 0.0)
+            };
+            let parsed = number("mbps")
+                .zip(number("downloaded_bytes"))
+                .zip(number("effective_bytes"))
+                .zip(number("transfer_seconds"));
+            let label = match field(raw, "measurement") {
+                "sustained" => "持續下載估計",
+                "short" => "短下載平均（流量上限）",
+                _ => return "未取得有效測速結果，請重試".into(),
+            };
+            if let Some((((speed, downloaded), effective), seconds)) = parsed {
+                format!("{}{label}：{speed:.1} Mbps\n來源：speed.cloudflare.com\n下載 {:.0} MB（有效 {:.0} MB／{seconds:.3} s）\n排除暖機與首位元組等待，非線路峰值；路徑細節見進階輸出",
+                    if args.first().map(String::as_str) == Some("vpn") { "VPN " } else { "直連" },
+                    downloaded / 1_000_000.0, effective / 1_000_000.0)
+            } else {
+                "未取得有效測速結果，請重試".into()
             }
         }
         "health" => {

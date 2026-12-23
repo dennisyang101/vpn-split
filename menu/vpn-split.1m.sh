@@ -162,12 +162,12 @@ action '匯出清單…' export
 printf '%s\n' '---' '診斷'
 action '--查看連線與分流狀態' status
 action '--測試清單目標的 HTTPS 連線' health
-if [[ $readonly == true ]]; then printf -- '--直連測速（10 MB，%s） | disabled=true\n' "$readonly_reason"
-else printf -- '--直連測速（10 MB） | bash=%s param1=speedtest param2=direct terminal=false refresh=true\n' "$(quote "$SELF")"; fi
+if [[ $readonly == true ]]; then printf -- '--直連測速（最高 250 MB，%s） | disabled=true\n' "$readonly_reason"
+else printf -- '--直連測速（最高 250 MB） | bash=%s param1=speedtest param2=direct terminal=false refresh=true\n' "$(quote "$SELF")"; fi
 if [[ $connected == yes && $iface =~ ^utun[0-9]+$ ]]; then
-  printf -- '--VPN 測速（10 MB） | bash=%s param1=speedtest param2=vpn terminal=false refresh=true\n' "$(quote "$SELF")"
+  printf -- '--VPN 測速（最高 250 MB） | bash=%s param1=speedtest param2=vpn terminal=false refresh=true\n' "$(quote "$SELF")"
 else
-  printf '%s\n' '--VPN 測速（10 MB） | disabled=true'
+  printf '%s\n' '--VPN 測速（最高 250 MB） | disabled=true'
 fi
 action '--檢查設定與路由' doctor
 show_feedback
