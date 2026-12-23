@@ -2,6 +2,9 @@
 
 use std::io;
 use std::process::{Command, Stdio};
+use std::time::Instant;
+mod deadline;
+pub use deadline::DeadlineSys;
 
 #[derive(Debug, Clone, Default)]
 pub struct Out {
@@ -19,6 +22,20 @@ pub trait Sys: Send + Sync {
 
     fn run_env(&self, prog: &str, args: &[&str], _remove_env: &[&str]) -> io::Result<Out> {
         self.run(prog, args)
+    }
+
+    /// Absolute deadline shared by every subprocess in a diagnostic operation.
+    fn run_until(
+        &self,
+        prog: &str,
+        args: &[&str],
+        remove_env: &[&str],
+        until: Instant,
+    ) -> io::Result<Out> {
+        deadline::check(until)?;
+        let out = self.run_env(prog, args, remove_env)?;
+        deadline::check(until)?;
+        Ok(out)
     }
 
     /// Exit code with stdout/stderr discarded, for status queries whose output the user shouldn't see.
@@ -40,6 +57,16 @@ pub trait Sys: Send + Sync {
 pub struct RealSys;
 
 impl Sys for RealSys {
+    fn run_until(
+        &self,
+        prog: &str,
+        args: &[&str],
+        remove_env: &[&str],
+        until: Instant,
+    ) -> io::Result<Out> {
+        deadline::run(prog, args, remove_env, until)
+    }
+
     fn quiet_status(&self, prog: &str, args: &[&str]) -> io::Result<Option<i32>> {
         let status = Command::new(prog)
             .args(args)
