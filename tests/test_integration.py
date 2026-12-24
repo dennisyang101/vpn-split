@@ -146,6 +146,144 @@ esac''')
         self.assertNotIn("bash=", line)
         self.assertIn('param1="export"', external)
 
+    def test_release_archive_excludes_appledouble_and_extended_metadata(self):
+        import tarfile
+        package = self.base / "package with 'quotes"
+        package.mkdir()
+        binary = package / "vpn-split"
+        binary.write_bytes(b"release binary fixture")
+        subprocess.run(["/usr/bin/xattr", "-w", "local.vpn-split.test", "metadata", str(binary)], check=True)
+        result = subprocess.run(["make", "archive", f"ARCHIVE_DIR={package}"], cwd=ROOT,
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(package / "vpn-split-macos-universal.tar.gz") as archive:
+            members = archive.getmembers()
+            self.assertEqual([member.name for member in members], ["vpn-split"])
+            self.assertTrue(members[0].isfile())
+            self.assertEqual(members[0].pax_headers, {})
+            self.assertEqual(archive.extractfile(members[0]).read(), b"release binary fixture")
+
+    def test_update_render_is_local_and_preserves_unrelated_result(self):
+        self.run_cli("ui", "add", "existing.example")
+        before = (self.conf / ".ui/result").read_bytes()
+        out = self.run_cli("update", "render").stdout
+        self.assertIn("尚未檢查更新", out)
+        self.assertEqual((self.conf / ".ui/result").read_bytes(), before)
+        self.assertFalse((self.base / "calls").exists())
+
+    def test_update_busy_and_interrupted_states_are_truthful(self):
+        directory = self.conf / ".update"
+        directory.mkdir(mode=0o700)
+        import json
+        state = {"checked_at": 123, "status": "running", "message": "", "selection": None}
+        (directory / "state.json").write_text(json.dumps(state))
+        with (directory / "lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("更新操作進行中", self.run_cli("update", "render").stdout)
+            self.run_cli("__update-worker", "check")
+            self.assertEqual(json.loads((directory / "state.json").read_text()), state)
+        out = self.run_cli("update", "render").stdout
+        self.assertIn("中斷", out)
+        self.assertIn("123", out)
+        self.assertFalse((self.base / "calls").exists())
+
+    def test_update_cancel_pins_exact_version_and_preserves_install_and_selection(self):
+        import json
+        self.run_cli("ui", "add", "existing.example")
+        before = (self.conf / ".ui/result").read_bytes()
+        directory = self.conf / ".update"
+        directory.mkdir(mode=0o700)
+        version = "0.6.0"
+        names = ["vpn-split-macos-universal.tar.gz", "vpn-split-macos-universal.tar.gz.sha256"]
+        assets = [{"id": i + 7, "name": name, "size": 123,
+                   "browser_download_url": f"https://github.com/dennisyang101/vpn-split/releases/download/v{version}/{name}"}
+                  for i, name in enumerate(names)]
+        selection = {"version": version, "release_id": 42, "archive": assets[0], "checksum": assets[1]}
+        state = {"checked_at": 123, "status": "new", "message": "new", "selection": selection}
+        (directory / "state.json").write_text(json.dumps(state))
+        self.script("osascript", 'printf "%s\\n" "$@" > "$CALL_LOG"; exit 1')
+        self.run_cli("__update-worker", "install")
+        self.assertIn("0.6.0", (self.base / "calls").read_text())
+        self.assertNotIn("administrator privileges", (self.base / "calls").read_text())
+        after = json.loads((directory / "state.json").read_text())
+        self.assertEqual(after["selection"], selection)
+        self.assertEqual(after["checked_at"], 123)
+        self.assertEqual(after["status"], "cancelled")
+        self.assertIn("已取消", self.run_cli("update", "render").stdout)
+        self.assertEqual((self.conf / ".ui/result").read_bytes(), before)
+
+    def test_update_internal_privileged_commands_refuse_unprivileged_callers(self):
+        self.run_cli("__update-root", "{}", "{}", "install", ok=False)
+        self.run_cli("__update-recover", ok=False)
+        self.run_cli("__update-finalize", "0" * 64, ok=False)
+        self.assertFalse((self.base / "calls").exists())
+
+    def test_update_render_and_check_discover_other_config_installation_journal(self):
+        install_dir = self.base / "installed-bin"
+        install_dir.mkdir()
+        txn = install_dir / ".vpn-split-update"
+        txn.mkdir(mode=0o700)
+        (txn / "journal.json").write_text("{}")
+        (txn / "journal.json").chmod(0o600)
+        self.env["VPN_SPLIT_BIN_DIR"] = str(install_dir)
+        self.assertIn("安裝尚待復原", self.run_cli("update", "render").stdout)
+        self.run_cli("__update-worker", "check")
+        self.assertIn("未查詢網路", (self.conf / ".update/state.json").read_text())
+        self.assertTrue((txn / "journal.json").exists())
+
+    def test_update_install_without_selection_never_downloads_or_authorizes(self):
+        self.run_cli("__update-worker", "install")
+        self.assertIn("先檢查更新", self.run_cli("update", "render").stdout)
+        self.assertFalse((self.base / "calls").exists())
+
+    def test_menu_version_footer_survives_state_errors_and_never_checks_releases(self):
+        fake = self.script("version-cli", '''case "$*" in
+--version) printf 'vpn-split 0.5.0\\n';;
+'update render') printf '尚未檢查更新 | disabled=true\\n';;
+'ui render') exit 0;;
+*) exit 1;; esac''')
+        env = dict(self.env, VPN_SPLIT_BIN=str(fake))
+        out = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=env,
+                             capture_output=True, text=True, check=True).stdout
+        self.assertIn("vpn-split 0.5.0", out)
+        self.assertIn("檢查更新", out)
+        self.assertIn("param1=update", out)
+        self.assertFalse((self.base / "calls").exists())
+
+    def test_menu_known_version_survives_unrepresentable_config_and_self(self):
+        fake = self.script("safe-version-cli", "printf 'vpn-split 0.5.0\\n'")
+        for suffix in ("|injection", "\ninjection", "|", "\n"):
+            for field in ("config", "self", "directory"):
+                menu = ROOT / "menu/vpn-split.1m.sh"
+                env = dict(self.env, VPN_SPLIT_BIN=str(fake))
+                if field == "config":
+                    env["VPN_SPLIT_CONF_DIR"] = str(self.base / ("config" + suffix))
+                else:
+                    if field == "directory":
+                        directory = self.base / ("directory" + suffix)
+                        directory.mkdir()
+                        menu = directory / "menu"
+                    else:
+                        menu = self.base / ("menu" + suffix)
+                    menu.write_bytes((ROOT / "menu/vpn-split.1m.sh").read_bytes())
+                    menu.chmod(0o755)
+                result = subprocess.run([str(menu)], env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("vpn-split 0.5.0 | disabled=true", result.stdout)
+                self.assertNotIn("bash=", result.stdout)
+                self.assertNotIn("injection", result.stdout)
+
+    def test_menu_version_unknown_when_cli_missing_or_malformed(self):
+        for value in (None, "not a version", "vpn-split 1.2.3 | bash=evil", "vpn-split 01.2.3", "vpn-split 1.2.3-01", "vpn-split 1.2.3+dev..test"):
+            fake = self.bin / "missing-cli"
+            if value is not None:
+                fake = self.script("bad-version-cli", f"printf '%s\\n' {shlex.quote(value)}")
+            env = dict(self.env, VPN_SPLIT_BIN=str(fake))
+            out = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=env,
+                                 capture_output=True, text=True, check=True).stdout
+            self.assertIn("版本未知", out)
+            self.assertNotIn("bash=evil", out)
+
     def test_daemon_refuses_non_root_caller(self):
         self.run_cli("daemon", ok=False)
         self.assertFalse((self.base / "calls").exists())
