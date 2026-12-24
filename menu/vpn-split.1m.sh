@@ -15,7 +15,7 @@ quote() {
   printf '"%s"' "$value"
 }
 paths_supported=true
-show_update() {
+render_update() {
   local version='版本未知' raw core='(0|[1-9][0-9]*)' ident='[0-9A-Za-z-]+' pre part valid
   local -a identifiers
   if [[ -x $BIN ]]; then
@@ -32,13 +32,19 @@ show_update() {
       if [[ $valid == true ]]; then version=$raw; fi
     fi
   fi
-  printf '%s\n' '---' "$version | disabled=true"
+  printf '%s\n' "$version | disabled=true"
   if [[ $paths_supported == true && -x $BIN && $version != '版本未知' ]]; then
     "$BIN" update render 2>/dev/null || printf '更新狀態未知 | disabled=true\n'
     printf '檢查更新… | bash=%s param1=update param2=check terminal=false refresh=true\n' "$(quote "$SELF")"
     printf '安裝已選取的更新… | bash=%s param1=update param2=install terminal=false refresh=true\n' "$(quote "$SELF")"
     printf '復原中斷的更新… | bash=%s param1=update param2=recover terminal=false refresh=true\n' "$(quote "$SELF")"
   fi
+}
+show_update() {
+  local line
+  printf '%s\n' '---' '版本與更新'
+  # Nest the entire payload, including output emitted before render fails.
+  render_update | while IFS= read -r line || [[ -n $line ]]; do printf -- '--%s\n' "$line"; done
 }
 trap show_update EXIT
 # Version probing emits only validated semver, never path attributes on this exit.
