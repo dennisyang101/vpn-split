@@ -13,6 +13,7 @@ mod transfer;
 mod transfer_ui;
 mod txn;
 mod ui;
+mod update;
 
 use config::{EditAction, Mode, Paths, Provider};
 use error::{CmdResult, Failure};
@@ -23,7 +24,8 @@ vpn-split add|remove <domain|*.domain|URL|IPv4|CIDR> ... | list
 vpn-split config [manual|scutil SERVICE|hooks START_PATH STOP_PATH]
 vpn-split connect | disconnect | mode [split|full]
 vpn-split check DOMAIN | health | speedtest [direct|vpn] | routing-plan
-vpn-split install [--routing] | uninstall [--routing]";
+vpn-split install [--routing] | uninstall [--routing]
+vpn-split update render|check|install|recover";
 
 fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions.
@@ -119,6 +121,14 @@ fn run(args: &[String]) -> CmdResult {
         }
         "health" => diag::health(&sys::RealSys, &p)?,
         "speedtest" => diag::speedtest(&sys::RealSys, &p, rest)?,
+        "update" => update::run(&p, rest)?,
+        "__update-worker" => update::worker(&p, rest)?,
+        "__update-root" => update::root(rest)?,
+        "__update-recover" if rest.is_empty() => update::recover_root()?,
+        "__update-finalize" if rest.len() == 1 => update::finalize_root(&rest[0])?,
+        "__update-plugin" if rest.is_empty() => {
+            print!("{}", include_str!("../menu/vpn-split.1m.sh"))
+        }
         "ui" => ui::run(&p, rest)?,
         "__ui-worker" => ui::worker(&p, rest)?,
         "__ui-network" if rest.is_empty() => ui::network::worker(&p).map_err(|e| e.to_string())?,

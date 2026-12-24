@@ -3,7 +3,10 @@
 # <swiftbar.hideRunInTerminal>true</swiftbar.hideRunInTerminal>
 set -uo pipefail
 BIN=${VPN_SPLIT_BIN:-"$HOME/.local/bin/vpn-split"}
-SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+SCRIPT_DIR=${0%/*}
+[[ $SCRIPT_DIR != "$0" ]] || SCRIPT_DIR=.
+# End the substitution with / so trailing newlines in directory names survive.
+SELF=$(cd "$SCRIPT_DIR" && printf '%s/' "$PWD")${0##*/}
 CONF_DIR=${VPN_SPLIT_CONF_DIR:-"$HOME/.config/vpn-split"}
 
 quote() {
@@ -11,9 +14,37 @@ quote() {
   value=${value//\\/\\\\}; value=${value//\"/\\\"}
   printf '"%s"' "$value"
 }
-# SwiftBar uses | as the attribute delimiter, so do not emit unrepresentable paths.
+paths_supported=true
+show_update() {
+  local version='版本未知' raw core='(0|[1-9][0-9]*)' ident='[0-9A-Za-z-]+' pre part valid
+  local -a identifiers
+  if [[ -x $BIN ]]; then
+    raw=$("$BIN" --version 2>/dev/null) || raw=''
+    if [[ $raw =~ ^vpn-split\ $core\.$core\.$core(-$ident(\.$ident)*)?(\+$ident(\.$ident)*)?$ ]]; then
+      valid=true
+      pre=${raw#vpn-split }; pre=${pre%%+*}
+      if [[ $pre == *-* ]]; then
+        pre=${pre#*-}; IFS=. read -r -a identifiers <<< "$pre"
+        for part in "${identifiers[@]}"; do
+          if [[ $part =~ ^[0-9]+$ && $part == 0?* ]]; then valid=false; fi
+        done
+      fi
+      if [[ $valid == true ]]; then version=$raw; fi
+    fi
+  fi
+  printf '%s\n' '---' "$version | disabled=true"
+  if [[ $paths_supported == true && -x $BIN && $version != '版本未知' ]]; then
+    "$BIN" update render 2>/dev/null || printf '更新狀態未知 | disabled=true\n'
+    printf '檢查更新… | bash=%s param1=update param2=check terminal=false refresh=true\n' "$(quote "$SELF")"
+    printf '安裝已選取的更新… | bash=%s param1=update param2=install terminal=false refresh=true\n' "$(quote "$SELF")"
+    printf '復原中斷的更新… | bash=%s param1=update param2=recover terminal=false refresh=true\n' "$(quote "$SELF")"
+  fi
+}
+trap show_update EXIT
+# Version probing emits only validated semver, never path attributes on this exit.
 for path in "$BIN" "$SELF" "$CONF_DIR"; do
   if [[ $path == *'|'* || $path == *$'\n'* || $path == *$'\r'* ]]; then
+    paths_supported=false
     printf 'VPN ?\n---\n路徑含不支援字元\n'; exit 1
   fi
 done
@@ -25,6 +56,7 @@ if [[ ${1:-} == add ]]; then
   exit 0
 fi
 case ${1:-} in
+  update) trap - EXIT; shift; exec "$BIN" update "$@";;
   status|health|speedtest|doctor|connect|disconnect|mode|remove|import|export)
     exec "$BIN" ui "$@";;
 esac

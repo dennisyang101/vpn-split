@@ -12,13 +12,13 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) mod network;
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
 }
-fn private_file(path: &Path) -> std::io::Result<File> {
+pub(crate) fn private_file(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -28,7 +28,7 @@ fn private_file(path: &Path) -> std::io::Result<File> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
 }
-fn save(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
+pub(crate) fn save(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
     let tmp = dir.join(format!("{name}.{}", std::process::id()));
     let mut file = OpenOptions::new()
         .write(true)
@@ -43,11 +43,11 @@ fn save(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
     }
     result
 }
-fn lock(file: &File) -> bool {
+pub(crate) fn lock(file: &File) -> bool {
     // SAFETY: flock only uses the valid descriptor for the lifetime of this File.
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
 }
-fn text(s: &str) -> String {
+pub(crate) fn text(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control())
         .map(|c| if c == '|' { '｜' } else { c })
@@ -72,7 +72,7 @@ fn refresh_url(plugin_path: Option<&str>) -> String {
         .collect();
     format!("swiftbar://refreshplugin?name={encoded}")
 }
-fn refresh() {
+pub(crate) fn refresh() {
     if std::env::var("SWIFTBAR").as_deref() == Ok("1") {
         let _ = Command::new("/usr/bin/open")
             .arg("-g")
