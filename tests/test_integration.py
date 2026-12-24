@@ -236,6 +236,74 @@ esac''')
         self.assertIn("先檢查更新", self.run_cli("update", "render").stdout)
         self.assertFalse((self.base / "calls").exists())
 
+    def update_children(self, out):
+        lines = out.splitlines()
+        self.assertEqual(lines.count("版本與更新"), 1, out)
+        index = lines.index("版本與更新")
+        self.assertEqual(lines[index - 1], "---")
+        children = lines[index + 1:]
+        self.assertTrue(children)
+        for line in children:
+            self.assertTrue(line.startswith("--"), line)
+        return [line[2:] for line in children]
+
+    def test_menu_update_submenu_preserves_render_and_action_attributes(self):
+        menu = self.base / 'menu with \'single\' and "double" quotes'
+        menu.write_bytes((ROOT / "menu/vpn-split.1m.sh").read_bytes())
+        menu.chmod(0o755)
+        rendered = ('更新狀態 | disabled=true\n上次檢查：Unix 123 | disabled=true\n'
+                    '官方版本與手動下載 | href=https://github.com/dennisyang101/vpn-split/releases\n'
+                    '--既有子項 | disabled=true')
+        for failed in (False, True):
+            with self.subTest(partial_failure=failed):
+                fake = self.script('cli with \'single\' and "double" quotes', '''case "$*" in
+--version) printf 'vpn-split 1.2.3-rc.1+build.7\\n';;
+'ui menu-info') printf 'routing_kind=unverified\\n';;
+'ui render') exit 0;;
+'update render') printf '%s' ''' + shlex.quote(rendered + "\n") + f'''; exit {int(failed)};;
+*) printf 'unexpected command\\n' >> "$CALL_LOG"; exit 99;; esac''')
+                result = subprocess.run([str(menu)], env=dict(self.env, VPN_SPLIT_BIN=str(fake)),
+                                        capture_output=True, text=True, check=True)
+                children = self.update_children(result.stdout)
+                expected = ["vpn-split 1.2.3-rc.1+build.7 | disabled=true", *rendered.splitlines()]
+                if failed:
+                    expected.append("更新狀態未知 | disabled=true")
+                # Compare the complete payload, not just parsed/selected attributes.
+                quoted = '"' + str(menu).replace('\\', '\\\\').replace('"', '\\"') + '"'
+                for label, verb in (("檢查更新…", "check"), ("安裝已選取的更新…", "install"),
+                                    ("復原中斷的更新…", "recover")):
+                    expected.append(f"{label} | bash={quoted} param1=update param2={verb} terminal=false refresh=true")
+                self.assertEqual(children, expected)
+                self.assertIn("診斷", result.stdout.splitlines())
+                self.assertFalse((self.base / "calls").exists())
+
+    def test_menu_update_submenu_real_local_states(self):
+        import json
+        directory = self.conf / ".update"
+        directory.mkdir(mode=0o700)
+        state = {"checked_at": 123, "status": "running", "message": "", "selection": None}
+        (directory / "state.json").write_text(json.dumps(state))
+        env = dict(self.env, VPN_SPLIT_BIN=str(CLI))
+
+        def render():
+            result = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=env,
+                                    capture_output=True, text=True, timeout=15, check=True)
+            children = self.update_children(result.stdout)
+            self.assertTrue(any(line.startswith("上次檢查：Unix 123") for line in children))
+            self.assertIn("官方版本與手動下載 | href=https://github.com/dennisyang101/vpn-split/releases", children)
+            return "\n".join(children)
+
+        # Prevent unrelated network-state workers: the menu exits on invalid config.
+        (self.conf / "provider.conf").write_text("invalid config\n")
+        with (directory / "lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("更新操作進行中", render())
+        self.assertIn("上次更新操作中斷", render())
+        state["recovery_required"] = True
+        (directory / "state.json").write_text(json.dumps(state))
+        self.assertIn("安裝尚待復原", render())
+        self.assertFalse((self.base / "calls").exists())
+
     def test_menu_version_footer_survives_state_errors_and_never_checks_releases(self):
         fake = self.script("version-cli", '''case "$*" in
 --version) printf 'vpn-split 0.5.0\\n';;
@@ -245,18 +313,23 @@ esac''')
         env = dict(self.env, VPN_SPLIT_BIN=str(fake))
         out = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=env,
                              capture_output=True, text=True, check=True).stdout
-        self.assertIn("vpn-split 0.5.0", out)
+        children = self.update_children(out)
+        self.assertEqual(children[0], "vpn-split 0.5.0 | disabled=true")
+        self.assertIn("尚未檢查更新 | disabled=true", children)
         self.assertIn("檢查更新", out)
         self.assertIn("param1=update", out)
         self.assertFalse((self.base / "calls").exists())
 
     def test_menu_known_version_survives_unrepresentable_config_and_self(self):
         fake = self.script("safe-version-cli", "printf 'vpn-split 0.5.0\\n'")
-        for suffix in ("|injection", "\ninjection", "|", "\n"):
-            for field in ("config", "self", "directory"):
+        for suffix in ("|injection", "\ninjection", "\rinjection", "|", "\n"):
+            for field in ("config", "self", "directory", "bin"):
                 menu = ROOT / "menu/vpn-split.1m.sh"
                 env = dict(self.env, VPN_SPLIT_BIN=str(fake))
-                if field == "config":
+                if field == "bin":
+                    unsafe_bin = self.script("cli" + suffix, "printf 'vpn-split 0.5.0\\n'")
+                    env["VPN_SPLIT_BIN"] = str(unsafe_bin)
+                elif field == "config":
                     env["VPN_SPLIT_CONF_DIR"] = str(self.base / ("config" + suffix))
                 else:
                     if field == "directory":
@@ -269,7 +342,7 @@ esac''')
                     menu.chmod(0o755)
                 result = subprocess.run([str(menu)], env=env, capture_output=True, text=True, check=False)
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("vpn-split 0.5.0 | disabled=true", result.stdout)
+                self.assertEqual(self.update_children(result.stdout), ["vpn-split 0.5.0 | disabled=true"])
                 self.assertNotIn("bash=", result.stdout)
                 self.assertNotIn("injection", result.stdout)
 
@@ -281,7 +354,7 @@ esac''')
             env = dict(self.env, VPN_SPLIT_BIN=str(fake))
             out = subprocess.run([str(ROOT / "menu/vpn-split.1m.sh")], env=env,
                                  capture_output=True, text=True, check=True).stdout
-            self.assertIn("版本未知", out)
+            self.assertEqual(self.update_children(out), ["版本未知 | disabled=true"])
             self.assertNotIn("bash=evil", out)
 
     def test_daemon_refuses_non_root_caller(self):

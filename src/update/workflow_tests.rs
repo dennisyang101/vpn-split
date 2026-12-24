@@ -33,7 +33,11 @@ fn fixture(script: &str) -> (Selection, Vec<u8>, Vec<u8>, Vec<u8>) {
 }
 #[test]
 fn explicit_checks_record_attempt_time_and_current_new_ahead_errors() {
-    for (version, status) in [("0.6.0", "new"), ("0.5.0", "current"), ("0.4.9", "ahead")] {
+    for (version, status) in [
+        ("0.6.0", "new"),
+        (env!("CARGO_PKG_VERSION"), "current"),
+        ("0.4.9", "ahead"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let mut state = State::default();
         let (_, release, _, _) = fixture("fake");
