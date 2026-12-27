@@ -143,9 +143,16 @@ fn check_with(state: &mut State, dir: &Path, fetch: &Fetch) -> Result<()> {
     Ok(())
 }
 fn confirm(version: &str) -> bool {
+    confirm_dialog(
+        &format!("安裝 vpn-split {version}？既有設定將保留。如已安裝分流服務，安裝及最終確認可能各要求一次管理員授權，並短暫中斷路由；請保留獨立復原連線。"),
+        "vpn-split 更新",
+        "安裝",
+    )
+}
+fn confirm_dialog(message: &str, title: &str, button: &str) -> bool {
     Command::new("osascript").args(["-e","on run argv","-e",
-        "set answer to display dialog (\"安裝 vpn-split \" & item 1 of argv & \"？既有設定將保留。如已安裝分流服務，安裝及最終確認可能各要求一次管理員授權，並短暫中斷路由；請保留獨立復原連線。\") with title \"vpn-split 更新\" buttons {\"取消\", \"安裝\"} default button \"取消\" cancel button \"取消\"",
-        "-e","if button returned of answer is \"安裝\" then return \"confirmed-update\"","-e","return \"\"","-e","end run",version])
+        "set answer to display dialog (item 1 of argv) with title (item 2 of argv) buttons {\"取消\", item 3 of argv} default button \"取消\" cancel button \"取消\"",
+        "-e","if button returned of answer is (item 3 of argv) then return \"confirmed-update\"","-e","return \"\"","-e","end run",message,title,button])
         .stdin(Stdio::null()).stderr(Stdio::null()).output().is_ok_and(|o|o.status.success()&&o.stdout==b"confirmed-update\n")
 }
 fn bin_directory() -> Result<PathBuf> {
@@ -366,7 +373,11 @@ fn local_lock(plan: &Plan) -> Result<OperationLock> {
     Ok(OperationLock(file))
 }
 fn recover_user(dir: &Path) -> Result<String> {
-    if !confirm("中斷交易（還原原版本）") {
+    if !confirm_dialog(
+        "復原中斷的更新並還原原版本？既有設定將保留，不會下載新版。若需復原既有分流服務，可能要求管理員授權並短暫中斷路由；請保留獨立復原連線。",
+        "vpn-split 復原更新",
+        "復原",
+    ) {
         return Ok("已取消復原，未變更安裝".into());
     }
     let plan = plan()?;
